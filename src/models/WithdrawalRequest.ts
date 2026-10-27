@@ -13,12 +13,37 @@ const WithdrawalRequestSchema = new Schema(
       required: true,
       min: 1,
     },
+    fee: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    netAmount: {
+      type: Number,
+      required: true,
+      min: 1,
+    },
+    isExpress: {
+      type: Boolean,
+      default: false,
+    },
     status: {
       type: String,
       required: true,
-      enum: ["pending", "approved", "rejected", "cancelled"],
+      enum: ["pending", "processing", "completed", "rejected", "cancelled"],
       default: "pending",
       index: true,
+    },
+    paymentMethod: {
+      type: {
+        type: String,
+        enum: ["instapay", "wallet", "bank"],
+        required: true,
+      },
+      details: {
+        type: Schema.Types.Mixed,
+        required: true,
+      },
     },
     payoutMethod: {
       type: String,
@@ -33,6 +58,19 @@ const WithdrawalRequestSchema = new Schema(
       type: String,
       default: null,
     },
+    processedBy: {
+      type: Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    receiptUrl: {
+      type: String,
+      default: null,
+    },
+    adminNotes: {
+      type: String,
+      default: null,
+    },
     resolvedBy: {
       type: Types.ObjectId,
       ref: "User",
@@ -42,6 +80,10 @@ const WithdrawalRequestSchema = new Schema(
       type: Date,
       default: Date.now,
       required: true,
+    },
+    processedAt: {
+      type: Date,
+      default: null,
     },
     resolvedAt: {
       type: Date,

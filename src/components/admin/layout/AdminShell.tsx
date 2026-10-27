@@ -123,6 +123,12 @@ const sections = [
     statKey: null,
   },
   {
+    href: "/admin/payouts",
+    label: "Driver Payouts",
+    icon: Banknote,
+    statKey: null,
+  },
+  {
     href: "/admin/transactions",
     label: "Transactions",
     icon: ChartNoAxesCombined,

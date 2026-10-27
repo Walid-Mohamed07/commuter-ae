@@ -54,6 +54,7 @@ const AdminSettingsSchema = new Schema(
   {
     walletReserveAmount: { type: Number, required: true, default: 200 },
     defaultWithdrawalLimit: { type: Number, required: false, default: null },
+    expressWithdrawalFee: { type: Number, required: true, default: 100 },
     availabilityLockTime: { type: String, required: true, default: "17:00" },
     nomatchCutoffTime: { type: String, required: true, default: "23:00" },
     sharedRideWaitingListEnabled: {

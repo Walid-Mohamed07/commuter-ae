@@ -52,7 +52,7 @@ const DRIVER_NAV_LINKS = [
   { href: "/ride-requests", labelKey: "nav.ride_requests", icon: Inbox },
   { href: "/my-trips", labelKey: "nav.my_trips", icon: History },
   { href: "/availability", labelKey: "nav.availability", icon: CalendarClock },
-  { href: "/wallet", labelKey: "nav.wallet", icon: Wallet },
+  { href: "/driver/wallet", labelKey: "nav.wallet", icon: Wallet },
   { href: "/profile", labelKey: "nav.profile", icon: User },
 ] as const;
 

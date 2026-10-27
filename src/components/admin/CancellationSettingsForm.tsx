@@ -74,6 +74,7 @@ export default function CancellationSettingsForm() {
   const [walletReserveAmount, setWalletReserveAmount] = useState<number>(200);
   const [defaultWithdrawalLimit, setDefaultWithdrawalLimit] =
     useState<string>("");
+  const [expressWithdrawalFee, setExpressWithdrawalFee] = useState<number>(100);
   const [availabilityLockTime, setAvailabilityLockTime] =
     useState<string>("17:00");
   const [nomatchCutoffTime, setNomatchCutoffTime] =
@@ -111,6 +112,7 @@ export default function CancellationSettingsForm() {
             ? String(json.data.defaultWithdrawalLimit)
             : "",
         );
+        setExpressWithdrawalFee(json.data.expressWithdrawalFee ?? 100);
         setAvailabilityLockTime(json.data.availabilityLockTime ?? "17:00");
         setNomatchCutoffTime(json.data.nomatchCutoffTime ?? "23:00");
         setBroadcastOriginEnabled(json.data.broadcastOriginFilter?.enabled ?? true);
@@ -188,6 +190,7 @@ export default function CancellationSettingsForm() {
             defaultWithdrawalLimit.trim() === ""
               ? null
               : Number(defaultWithdrawalLimit),
+          expressWithdrawalFee: Number(expressWithdrawalFee),
           availabilityLockTime,
           nomatchCutoffTime,
           broadcastOriginFilter: {
@@ -445,6 +448,17 @@ export default function CancellationSettingsForm() {
                 value={defaultWithdrawalLimit}
                 onChange={(e) => setDefaultWithdrawalLimit(e.target.value)}
                 className="w-full bg-[var(--color-panel)] border border-[var(--color-border)] rounded-xl px-4 py-2.5 text-[var(--color-primary)] focus:outline-none focus:border-[var(--color-secondary)]"
+              />
+            </AdminFormField>
+            <AdminFormField label="Express Withdrawal Fee (EGP)">
+              <input
+                type="number"
+                min="0"
+                step="10"
+                value={expressWithdrawalFee}
+                onChange={(e) => setExpressWithdrawalFee(Number(e.target.value))}
+                className="w-full bg-[var(--color-panel)] border border-[var(--color-border)] rounded-xl px-4 py-2.5 text-[var(--color-primary)] focus:outline-none focus:border-[var(--color-secondary)]"
+                required
               />
             </AdminFormField>
           </div>

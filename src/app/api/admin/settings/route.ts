@@ -31,6 +31,7 @@ export async function PUT(req: NextRequest) {
     const {
       walletReserveAmount,
       defaultWithdrawalLimit,
+      expressWithdrawalFee,
       availabilityLockTime,
       nomatchCutoffTime,
       cancellationTiers,
@@ -60,6 +61,18 @@ export async function PUT(req: NextRequest) {
     ) {
       return NextResponse.json(
         { error: "defaultWithdrawalLimit must be a positive number or null." },
+        { status: 400 },
+      );
+    }
+
+    if (
+      expressWithdrawalFee !== undefined &&
+      (typeof expressWithdrawalFee !== "number" ||
+        expressWithdrawalFee < 0 ||
+        !Number.isFinite(expressWithdrawalFee))
+    ) {
+      return NextResponse.json(
+        { error: "expressWithdrawalFee must be a non-negative number." },
         { status: 400 },
       );
     }
@@ -148,6 +161,7 @@ export async function PUT(req: NextRequest) {
         $set: {
           walletReserveAmount,
           defaultWithdrawalLimit: defaultWithdrawalLimit ?? null,
+          ...(expressWithdrawalFee !== undefined && { expressWithdrawalFee }),
           availabilityLockTime,
           nomatchCutoffTime,
           ...(cancellationTiers && { cancellationTiers }),

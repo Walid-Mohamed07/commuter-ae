@@ -62,6 +62,36 @@ const DriverSchema = new Schema(
     payoutBankName: { type: String, trim: true },
     payoutAccountNumber: { type: String, trim: true },
     payoutAccountHolder: { type: String, trim: true },
+
+    // ── Driver Wallet ──
+    wallet: {
+      balance: { type: Number, default: 0, min: 0 },
+      totalEarnings: { type: Number, default: 0, min: 0 },
+      totalWithdrawn: { type: Number, default: 0, min: 0 },
+      lastWithdrawalAt: { type: Date, default: null },
+    },
+
+    // ── Payment method for receiving payouts ──
+    paymentMethod: {
+      type: {
+        type: String,
+        enum: ["instapay", "wallet", "bank"],
+      },
+      details: {
+        // Instapay / Wallet
+        phone: { type: String, trim: true },
+        provider: {
+          type: String,
+          enum: ["vodafone", "etisalat", "orange", "we", null],
+        },
+        // Bank
+        accountNumber: { type: String, trim: true },
+        bankName: { type: String, trim: true },
+        iban: { type: String, trim: true },
+        accountHolderName: { type: String, trim: true },
+      },
+      updatedAt: { type: Date, default: null },
+    },
   },
   { timestamps: true }, // createdAt = "Profile since"
 );
