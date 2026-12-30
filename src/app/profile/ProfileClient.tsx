@@ -11,6 +11,7 @@ import PhoneVerificationCard from "@/components/shared/PhoneVerificationCard";
 import SecurityQuestionSetupCard from "@/components/shared/SecurityQuestionSetupCard";
 import type { SavedAddress } from "@/types/shared";
 import { useClientLocale } from "@/lib/i18n/client";
+import { compressImageForUpload } from "@/lib/clientImageCompression";
 import {
   DEFAULT_REGION,
   REGION_LIST,
@@ -134,15 +135,37 @@ export default function ProfileClient({
     setUploading(true);
     setError("");
     try {
+      let fileToUpload: File;
+      try {
+        fileToUpload = await compressImageForUpload(file, "profile");
+      } catch (compressionError) {
+        const compressionPayload =
+          compressionError && typeof compressionError === "object"
+            ? (compressionError as { error?: string; errorAr?: string })
+            : null;
+        setError(
+          dir === "rtl"
+            ? (compressionPayload?.errorAr ??
+              "تعذر ضغط الصورة.")
+            : (compressionPayload?.error ??
+              "This image could not be compressed."),
+        );
+        return;
+      }
       const formData = new FormData();
-      formData.append("file", file);
+      formData.append("file", fileToUpload);
+      formData.append("purpose", "profile");
       const uploadRes = await fetch("/api/upload", {
         method: "POST",
         body: formData,
       });
       const uploadData = await uploadRes.json();
       if (!uploadRes.ok) {
-        setError(uploadData.error ?? t("profile.upload_failed"));
+        setError(
+          dir === "rtl"
+            ? (uploadData.errorAr ?? uploadData.error ?? t("profile.upload_failed"))
+            : (uploadData.error ?? uploadData.errorAr ?? t("profile.upload_failed")),
+        );
         return;
       }
       const saveRes = await fetch("/api/auth/me", {
@@ -233,7 +256,7 @@ export default function ProfileClient({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/jpeg,image/png,image/webp"
+            accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif"
             style={{ display: "none" }}
             onChange={handlePicChange}
           />

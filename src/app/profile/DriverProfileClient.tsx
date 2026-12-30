@@ -26,6 +26,7 @@ import {
   REGION_LIST,
   type RegionCode,
 } from "@/lib/config/regions";
+import { compressImageForUpload } from "@/lib/clientImageCompression";
 
 interface Props {
   userNumber: number;
@@ -173,15 +174,41 @@ export default function DriverProfileClient({
     setUploadingProfilePic(true);
     setProfilePicError("");
     try {
+      let fileToUpload: File;
+      try {
+        fileToUpload = await compressImageForUpload(file, "profile");
+      } catch (compressionError) {
+        const compressionPayload =
+          compressionError && typeof compressionError === "object"
+            ? (compressionError as { error?: string; errorAr?: string })
+            : null;
+        setProfilePicError(
+          dir === "rtl"
+            ? (compressionPayload?.errorAr ??
+              "تعذر ضغط الصورة.")
+            : (compressionPayload?.error ??
+              "This image could not be compressed."),
+        );
+        return;
+      }
       const formData = new FormData();
-      formData.append("file", file);
+      formData.append("file", fileToUpload);
+      formData.append("purpose", "profile");
       const uploadResponse = await fetch("/api/upload", {
         method: "POST",
         body: formData,
       });
       const uploadData = await uploadResponse.json();
       if (!uploadResponse.ok) {
-        setProfilePicError(uploadData.error ?? t("profile.upload_failed"));
+        setProfilePicError(
+          dir === "rtl"
+            ? (uploadData.errorAr ??
+              uploadData.error ??
+              t("profile.upload_failed"))
+            : (uploadData.error ??
+              uploadData.errorAr ??
+              t("profile.upload_failed")),
+        );
         return;
       }
 
@@ -320,7 +347,7 @@ export default function DriverProfileClient({
           <input
             ref={profilePicInputRef}
             type="file"
-            accept="image/jpeg,image/png,image/webp"
+            accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif"
             hidden
             onChange={handleProfilePicChange}
           />

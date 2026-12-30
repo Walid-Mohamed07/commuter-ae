@@ -45,6 +45,49 @@ const mockedModules = new Map([
       },
     };`,
   ],
+  [
+    "@/lib/db/prisma",
+    `const state = globalThis[Symbol.for(${JSON.stringify(stateKey)})];
+    export const prisma = {
+      driver: {
+        async findUnique() {
+          state.findCalls += 1;
+          return state.driver;
+        },
+        async update(_args) {
+          const data = _args.data;
+          state.writes.push(data);
+          state.driver = { ...state.driver, ...data };
+          return state.driver;
+        },
+      },
+    };`,
+  ],
+  [
+    "@/lib/db/ids",
+    `export function isValidEntityId(id) {
+      return /^[0-9a-fA-F]{24}$/.test(String(id));
+    }`,
+  ],
+  [
+    "@/lib/mappers/dto",
+    `export function mapDriverToDto(driver) {
+      const legacy = driver.documents ?? {};
+      return {
+        ...driver,
+        documents: {
+          nationalIdFront: legacy.nationalIdFront ?? driver.docNationalIdFront,
+          nationalIdBack: legacy.nationalIdBack ?? driver.docNationalIdBack,
+          drivingLicense: legacy.drivingLicense ?? driver.docDrivingLicense,
+          carLicenseFront: legacy.carLicenseFront ?? driver.docCarLicenseFront,
+          carLicenseBack: legacy.carLicenseBack ?? driver.docCarLicenseBack,
+          criminalRecord: legacy.criminalRecord ?? driver.docCriminalRecord,
+          profilePic: legacy.profilePic ?? driver.docProfilePic,
+          carImage: legacy.carImage ?? driver.docCarImage,
+        },
+      };
+    }`,
+  ],
 ]);
 
 registerHooks({
@@ -90,6 +133,7 @@ const documentFields = [
 
 function completeDriver(verificationStatus = "pending") {
   return {
+    id: driverId,
     _id: driverId,
     userId: "507f1f77bcf86cd799439012",
     verificationStatus,
@@ -183,7 +227,7 @@ test("verification requires the driver profile-picture document", async () => {
 });
 
 test("requesting the current status succeeds without a write", async () => {
-  state.driver = { _id: driverId, verificationStatus: "verified" };
+  state.driver = { id: driverId, _id: driverId, verificationStatus: "verified" };
 
   const response = await patchStatus("verified");
   const body = await response.json();

@@ -11,7 +11,8 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import imageCompression from "browser-image-compression";
+import { compressImageForUpload } from "@/lib/clientImageCompression";
+import type { UploadPurpose } from "@/lib/uploads";
 import AppHeader from "@/components/layout/AppHeader";
 import { CAR_TYPE_LIST, type CarType } from "@/lib/config/driver";
 import { useClientLocale } from "@/lib/locale.client";
@@ -416,48 +417,24 @@ export default function DriverVerificationClient({
     setUploading((u) => ({ ...u, [key]: true }));
     try {
       let fileToUpload = file;
-
-      // Compress images only
-      const isImage = file.type.startsWith("image/");
-      const MAX_SIZE_MB = 5;
-      const COMPRESS_THRESHOLD_MB = 3; // Compress only if larger than 3MB
-
-      if (isImage && file.size > COMPRESS_THRESHOLD_MB * 1024 * 1024) {
-        try {
-          const compressionMsg = dir === "rtl"
-            ? "جاري ضغط الصورة..."
-            : "Compressing image...";
-          console.log(compressionMsg, `Original: ${(file.size / (1024 * 1024)).toFixed(2)}MB`);
-
-          const options = {
-            maxSizeMB: MAX_SIZE_MB,
-            maxWidthOrHeight: 1920, // Keep good quality
-            useWebWorker: true,
-            fileType: file.type as "image/jpeg" | "image/png" | "image/webp",
-            initialQuality: 0.85, // High quality (85%)
-          };
-
-          fileToUpload = await imageCompression(file, options);
-
-          console.log(
-            dir === "rtl" ? "تم الضغط:" : "Compressed:",
-            `${(fileToUpload.size / (1024 * 1024)).toFixed(2)}MB`
-          );
-        } catch (compressionErr) {
-          console.warn("Compression failed, using original file:", compressionErr);
-          // If compression fails, use original file
-          fileToUpload = file;
-        }
-      }
-
-      // Final size check (5MB max for images after compression)
-      const maxAllowedSize = 5 * 1024 * 1024;  // 5MB
-
-      if (fileToUpload.size > maxAllowedSize) {
-        const maxSizeMB = Math.round(maxAllowedSize / (1024 * 1024));
-        const sizeMsg = dir === "rtl"
-          ? `حجم الملف كبير جداً. الحد الأقصى ${maxSizeMB} ميجابايت.`
-          : `File size is too large. Maximum ${maxSizeMB}MB allowed.`;
+      const purpose: UploadPurpose =
+        key === "profilePic"
+          ? "profile"
+          : key === "carImage"
+            ? "car"
+            : "document";
+      try {
+        fileToUpload = await compressImageForUpload(file, purpose);
+      } catch (compressionError) {
+        const compressionPayload =
+          compressionError && typeof compressionError === "object"
+            ? (compressionError as { error?: string; errorAr?: string })
+            : null;
+        const sizeMsg =
+          dir === "rtl"
+            ? (compressionPayload?.errorAr ?? "تعذر ضغط الصورة.")
+            : (compressionPayload?.error ??
+              "Could not compress this image.");
         setErrorModal({ show: true, message: sizeMsg });
         if (fileInputs.current[key]) fileInputs.current[key]!.value = "";
         return;
@@ -465,26 +442,19 @@ export default function DriverVerificationClient({
 
       const formData = new FormData();
       formData.append("file", fileToUpload);
+      formData.append("purpose", purpose);
       const uploadRes = await fetch("/api/upload", { method: "POST", body: formData });
       const uploadData = await uploadRes.json();
 
       if (!uploadRes.ok) {
-        let errMsg = uploadData.error ?? "Upload failed.";
-
-        // Translate common errors to Arabic
-        if (dir === "rtl") {
-          if (errMsg.includes("too large")) {
-            errMsg = "حجم الملف كبير جداً. الحد الأقصى 5 ميجابايت.";
-          } else if (errMsg.includes("Unsupported file type")) {
-            errMsg = "نوع الملف غير مدعوم. استخدم JPG أو PNG فقط.";
-          } else if (errMsg.includes("No file provided")) {
-            errMsg = "لم يتم اختيار ملف.";
-          } else if (errMsg.includes("Unauthorized")) {
-            errMsg = "انتهت الجلسة. يرجى تسجيل الدخول مرة أخرى.";
-          } else if (errMsg.includes("Upload failed")) {
-            errMsg = "فشل رفع الملف. يرجى المحاولة مرة أخرى.";
-          }
-        }
+        const errMsg =
+          dir === "rtl"
+            ? (uploadData.errorAr ??
+              uploadData.error ??
+              "فشل رفع الملف. يرجى المحاولة مرة أخرى.")
+            : (uploadData.error ??
+              uploadData.errorAr ??
+              "Upload failed.");
 
         const debugInfo = uploadData.debug
           ? ` (${uploadData.debug.filename})`

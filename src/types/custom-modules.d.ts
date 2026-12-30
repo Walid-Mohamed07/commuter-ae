@@ -15,3 +15,13 @@ declare module "nodemailer/lib/mailer" {
   const t: unknown;
   export default t;
 }
+
+declare module "heic-convert" {
+  interface ConvertOptions {
+    buffer: Buffer;
+    format: "JPEG" | "PNG";
+    quality: number;
+  }
+
+  export default function convert(options: ConvertOptions): Promise<ArrayBuffer | Uint8Array>;
+}

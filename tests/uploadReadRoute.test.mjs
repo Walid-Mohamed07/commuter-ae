@@ -71,6 +71,24 @@ const mockedModules = new Map([
     };`,
   ],
   [
+    "@/lib/repositories/user.repo",
+    `export async function findSensitiveDocumentOwner(relativePath) {
+      return globalThis[Symbol.for(${JSON.stringify(stateKey)})].sensitiveDriver;
+    }`,
+  ],
+  [
+    "@/lib/storage/mediaStorage",
+    `export async function getMediaObject(filename) {
+      const state = globalThis[Symbol.for(${JSON.stringify(stateKey)})];
+      return state.file
+        ? {
+            buffer: Buffer.from("file contents"),
+            contentType: state.file.metadata?.contentType ?? "application/octet-stream",
+          }
+        : null;
+    }`,
+  ],
+  [
     "@/lib/uploads",
     `export const ALLOWED_UPLOAD_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".pdf"];
     export const UPLOAD_CONTENT_TYPES = {
@@ -137,7 +155,6 @@ test("a different non-admin user cannot read a sensitive document", async () => 
 
   assert.equal(response.status, 403);
   assert.equal(state.adminAuthCalls, 1);
-  assert.equal(state.driverQueries[0].$or.length, 6);
   assert.equal(state.downloadCalls, 0);
 });
 
