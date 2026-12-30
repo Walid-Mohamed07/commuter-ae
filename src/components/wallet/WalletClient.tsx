@@ -12,6 +12,7 @@ import {
   Banknote,
   Landmark,
   Smartphone,
+  ArrowRightLeft,
 } from "lucide-react";
 import { useClientLocale } from "@/lib/locale.client";
 import { toArabicDigits } from "@/lib/i18n";
@@ -49,20 +50,53 @@ interface WalletData {
 interface WithdrawalRequestItem {
   id: string;
   amountEgp: number;
-  status: "pending" | "approved" | "rejected" | "cancelled";
-  payoutMethod: "mobile_wallet" | "bank";
-  payoutDestination: string;
+  fee?: number;
+  netAmount?: number;
+  isExpress?: boolean;
+  status: "pending" | "processing" | "completed" | "rejected" | "cancelled";
   rejectionReason?: string | null;
   requestedAt: string;
   resolvedAt?: string | null;
 }
 
 interface PayoutMethod {
-  payoutMethod: "mobile_wallet" | "bank" | null;
+  payoutMethod: "mobile_wallet" | "instapay" | "bank" | null;
   payoutMobile: string;
   payoutBankName: string;
   payoutAccountNumber: string;
   payoutAccountHolder: string;
+}
+
+interface DriverPaymentMethod {
+  type: "instapay" | "wallet" | "bank";
+  details?: {
+    phone?: string;
+    provider?: string;
+    accountNumber?: string;
+    bankName?: string;
+    accountHolderName?: string;
+    iban?: string;
+  };
+}
+
+function toPayoutMethod(method: DriverPaymentMethod | null | undefined): PayoutMethod {
+  if (!method) {
+    return {
+      payoutMethod: null,
+      payoutMobile: "",
+      payoutBankName: "",
+      payoutAccountNumber: "",
+      payoutAccountHolder: "",
+    };
+  }
+
+  return {
+    payoutMethod: method.type === "wallet" ? "mobile_wallet" : method.type,
+    payoutMobile: method.details?.phone ?? "",
+    payoutBankName: method.details?.bankName ?? "",
+    payoutAccountNumber: method.details?.accountNumber ?? "",
+    payoutAccountHolder: method.details?.accountHolderName ?? "",
+  };
 }
 
 const PRESETS = [50, 100, 200, 500];
@@ -118,7 +152,8 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
       return locale === "ar" ? toArabicDigits(raw) : raw;
     });
 
-  const formatNumber = (value: number) => {
+  const formatNumber = (value: number | undefined) => {
+    if (value === undefined || value === null || !isFinite(value)) return "0";
     const out = value.toLocaleString(locale === "ar" ? "ar-EG" : "en-EG");
     return locale === "ar" ? toArabicDigits(out) : out;
   };
@@ -168,22 +203,57 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
   };
 
   const load = useCallback(async () => {
-    const res = await fetch("/api/wallet", { cache: "no-store" });
-    if (res.ok) setData(await res.json());
-  }, []);
+    const endpoint = initialRole === "driver" ? "/api/driver/wallet" : "/api/wallet";
+    const res = await fetch(endpoint, { cache: "no-store" });
+    if (res.ok) {
+      const json = await res.json();
+      // Driver endpoint returns { wallet, requests }
+      if (initialRole === "driver") {
+          const w = json.wallet ?? {};
+        setData({
+          balanceEgp: w.balanceEgp ?? w.balance ?? 0,
+          owedEgp: 0,
+          reserveAmount: w.reserveAmount ?? 200,
+          pendingWithdrawalAmount:
+            w.pendingWithdrawalAmount ?? w.pendingWithdrawals ?? 0,
+          withdrawalLimit: w.maxWithdrawalLimit ?? null,
+          withdrawableEgp: w.availableBalance ?? 0,
+          status: "active",
+          role: "driver",
+          transactions: [],
+        });
+        setWithdrawalRequests(json.requests ?? []);
+      } else {
+        setData(json);
+      }
+    }
+  }, [initialRole]);
 
   const loadRequests = useCallback(async () => {
+    if (initialRole === "driver") return; // Already loaded in load()
     const res = await fetch("/api/wallet/withdraw", { cache: "no-store" });
     if (res.ok) {
       const json = await res.json();
       setWithdrawalRequests(json.requests ?? []);
     }
-  }, []);
+  }, [initialRole]);
 
   const loadPayoutMethod = useCallback(async () => {
-    const res = await fetch("/api/wallet/payout-method", { cache: "no-store" });
+    const endpoint = initialRole === "driver"
+      ? "/api/driver/wallet/payment-method"
+      : "/api/wallet/payout-method";
+    const res = await fetch(endpoint, { cache: "no-store" });
     if (!res.ok) return;
     const json = await res.json();
+    if (initialRole === "driver") {
+      const next = toPayoutMethod(json.paymentMethod);
+      setPayout(next);
+      setPayoutDraft({
+        ...next,
+        payoutMethod: next.payoutMethod ?? "mobile_wallet",
+      });
+      return;
+    }
     const next: PayoutMethod = {
       payoutMethod: json.payoutMethod ?? null,
       payoutMobile: json.payoutMobile ?? "",
@@ -196,7 +266,7 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
       ...next,
       payoutMethod: next.payoutMethod ?? "mobile_wallet",
     });
-  }, []);
+  }, [initialRole]);
 
   // On return from Kashier: verify the pending top-up, then refresh.
   useEffect(() => {
@@ -274,8 +344,22 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
     setPayoutError("");
     setPayoutBusy(true);
     try {
-      const body =
-        payoutDraft.payoutMethod === "mobile_wallet"
+      const body = initialRole === "driver"
+        ? payoutDraft.payoutMethod === "mobile_wallet" ||
+          payoutDraft.payoutMethod === "instapay"
+          ? {
+              type: payoutDraft.payoutMethod === "instapay" ? "instapay" : "wallet",
+              details: { phone: payoutDraft.payoutMobile },
+            }
+          : {
+              type: "bank",
+              details: {
+                bankName: payoutDraft.payoutBankName,
+                accountNumber: payoutDraft.payoutAccountNumber,
+                accountHolderName: payoutDraft.payoutAccountHolder,
+              },
+            }
+        : payoutDraft.payoutMethod === "mobile_wallet"
           ? {
               payoutMethod: "mobile_wallet",
               payoutMobile: payoutDraft.payoutMobile,
@@ -286,8 +370,12 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
               payoutAccountNumber: payoutDraft.payoutAccountNumber,
               payoutAccountHolder: payoutDraft.payoutAccountHolder,
             };
-      const res = await fetch("/api/wallet/payout-method", {
-        method: "PATCH",
+      const endpoint = initialRole === "driver"
+        ? "/api/driver/wallet/payment-method"
+        : "/api/wallet/payout-method";
+      const method = initialRole === "driver" ? "PUT" : "PATCH";
+      const res = await fetch(endpoint, {
+        method,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
@@ -296,13 +384,15 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
         setPayoutError(json.error ?? t("wallet.topup_error"));
         return;
       }
-      const next: PayoutMethod = {
-        payoutMethod: json.payoutMethod,
-        payoutMobile: json.payoutMobile ?? "",
-        payoutBankName: json.payoutBankName ?? "",
-        payoutAccountNumber: json.payoutAccountNumber ?? "",
-        payoutAccountHolder: json.payoutAccountHolder ?? "",
-      };
+      const next: PayoutMethod = initialRole === "driver"
+        ? toPayoutMethod(json.paymentMethod)
+        : {
+            payoutMethod: json.payoutMethod,
+            payoutMobile: json.payoutMobile ?? "",
+            payoutBankName: json.payoutBankName ?? "",
+            payoutAccountNumber: json.payoutAccountNumber ?? "",
+            payoutAccountHolder: json.payoutAccountHolder ?? "",
+          };
       setPayout(next);
       setPayoutDraft(next);
       setNotice(t("wallet.saved_notice"));
@@ -326,10 +416,17 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
     }
     setWithdrawBusy(true);
     try {
-      const res = await fetch("/api/wallet/withdraw", {
+      const endpoint = initialRole === "driver"
+        ? "/api/driver/wallet/withdraw"
+        : "/api/wallet/withdraw";
+      const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ amount: amt }),
+        body: JSON.stringify(
+          initialRole === "driver"
+            ? { amountEgp: amt, isExpress: false }
+            : { amount: amt }
+        ),
       });
       const json = await res.json();
       if (!res.ok) {
@@ -338,7 +435,9 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
       }
       setNotice(json.message ?? t("wallet.saved_notice"));
       await load();
-      await loadRequests();
+      if (initialRole !== "driver") {
+        await loadRequests();
+      }
     } catch {
       setWithdrawError(t("wallet.network_error"));
     } finally {
@@ -349,7 +448,10 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
   async function handleCancelRequest(requestId: string) {
     setCancellingId(requestId);
     try {
-      const res = await fetch(`/api/wallet/withdraw/${requestId}/cancel`, {
+      const cancelEndpoint = initialRole === "driver"
+        ? `/api/driver/wallet/requests/${requestId}/cancel`
+        : `/api/wallet/withdraw/${requestId}/cancel`;
+      const res = await fetch(cancelEndpoint, {
         method: "POST",
       });
       const json = await res.json();
@@ -391,15 +493,34 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
 
   return (
     <main
+      className={isDriver ? "wallet-page wallet-driver-page" : "wallet-page"}
       style={{
-        maxWidth: 640,
+        width: "100%",
+        maxWidth: 1200,
         margin: "0 auto",
-        padding: "28px 20px 56px",
+        padding: "32px 24px 64px",
+        boxSizing: "border-box",
         direction: dir,
       }}
     >
+      {isDriver && (
+        <header className="wallet-page-heading">
+          <div>
+            <p className="wallet-page-kicker">{t("wallet.earnings_balance")}</p>
+            <h1>{t("wallet.driver_wallet_title")}</h1>
+            <p className="wallet-page-description">
+              {t("wallet.driver_wallet_description")}
+            </p>
+          </div>
+          <div className="wallet-page-heading-icon" aria-hidden="true">
+            <WalletIcon size={24} />
+          </div>
+        </header>
+      )}
+
       {/* Balance card */}
       <div
+        className="wallet-balance-card"
         style={{
           background: "linear-gradient(135deg, #0B1E3D 0%, #14315c 100%)",
           borderRadius: 18,
@@ -526,6 +647,7 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
 
       {notice && (
         <p
+          className="wallet-notice"
           style={{
             fontSize: 13,
             color: "#0B1E3D",
@@ -541,7 +663,7 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
       )}
 
       {isDriver ? (
-        <>
+        <div className="wallet-driver-tools">
           <section style={cardStyle}>
             <h2
               style={{
@@ -561,6 +683,7 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
               {(
                 [
                   ["mobile_wallet", t("wallet.mobile_wallet"), Smartphone],
+                  ["instapay", t("wallet.instapay"), ArrowRightLeft],
                   ["bank", t("wallet.bank_account"), Landmark],
                 ] as const
               ).map(([key, label, Icon]) => (
@@ -600,10 +723,15 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
               ))}
             </div>
 
-            {payoutDraft.payoutMethod === "mobile_wallet" ? (
+            {payoutDraft.payoutMethod === "mobile_wallet" ||
+            payoutDraft.payoutMethod === "instapay" ? (
               <input
                 type="tel"
-                placeholder={t("wallet.mobile_wallet_placeholder")}
+                placeholder={
+                  payoutDraft.payoutMethod === "instapay"
+                    ? t("wallet.instapay_placeholder")
+                    : t("wallet.mobile_wallet_placeholder")
+                }
                 value={payoutDraft.payoutMobile}
                 onChange={(e) =>
                   setPayoutDraft((p) => ({
@@ -613,7 +741,11 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
                       .slice(0, 11),
                   }))
                 }
-                aria-label={t("wallet.mobile_wallet_label")}
+                aria-label={
+                  payoutDraft.payoutMethod === "instapay"
+                    ? t("wallet.instapay_label")
+                    : t("wallet.mobile_wallet_label")
+                }
                 style={inputStyle}
               />
             ) : (
@@ -808,7 +940,8 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
               >
                 {withdrawalRequests.map((req) => {
                   const isPending = req.status === "pending";
-                  const isApproved = req.status === "approved";
+                  const isProcessing = req.status === "processing";
+                  const isCompleted = req.status === "completed";
                   const isRejected = req.status === "rejected";
                   return (
                     <div
@@ -835,22 +968,36 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
                             {formatNumber(req.amountEgp)}{" "}
                             {t("wallet.egp_suffix")}
                           </strong>
+                          {req.isExpress && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: "2px 6px",
+                                borderRadius: 8,
+                                background: "rgba(245, 166, 35, 0.2)",
+                                color: "#D97706",
+                              }}
+                            >
+                              {t("wallet.express")}
+                            </span>
+                          )}
                           <span
                             style={{
                               fontSize: 11,
                               fontWeight: 700,
                               padding: "2px 8px",
                               borderRadius: 12,
-                              background: isPending
+                              background: isPending || isProcessing
                                 ? "rgba(245, 166, 35, 0.15)"
-                                : isApproved
+                                : isCompleted
                                   ? "rgba(0, 194, 168, 0.15)"
                                   : isRejected
                                     ? "rgba(231, 76, 60, 0.15)"
                                     : "#E2E8F0",
-                              color: isPending
+                              color: isPending || isProcessing
                                 ? "#D97706"
-                                : isApproved
+                                : isCompleted
                                   ? "#00A38D"
                                   : isRejected
                                     ? "#E74C3C"
@@ -867,10 +1014,14 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
                             margin: "4px 0 0",
                           }}
                         >
-                          {t("wallet.destination_prefix")}{" "}
-                          {req.payoutDestination} &bull;{" "}
                           {new Date(req.requestedAt).toLocaleDateString(
                             locale === "ar" ? "ar-EG" : "en-EG",
+                          )}
+                          {req.fee && req.fee > 0 && (
+                            <>
+                              {" • "}
+                              {t("wallet.fee_label")}: {formatNumber(req.fee)} {t("wallet.egp_suffix")}
+                            </>
                           )}
                         </p>
                         {req.rejectionReason && (
@@ -913,7 +1064,7 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
               </div>
             </section>
           )}
-        </>
+        </div>
       ) : (
         <section style={cardStyle}>
           <h2
@@ -1017,6 +1168,7 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
       )}
 
       {/* Ledger */}
+      <section className="wallet-history">
       <h2
         style={{
           fontSize: 15,
@@ -1126,8 +1278,114 @@ export default function WalletClient({ role: initialRole }: { role?: string }) {
           })}
         </div>
       )}
+      </section>
 
-      <style>{`.spin { animation: spin 0.7s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }`}</style>
+      <style>{`
+        .wallet-page-heading {
+          grid-column: 1 / -1;
+          display: flex;
+          align-items: flex-end;
+          justify-content: space-between;
+          gap: 20px;
+          margin-bottom: 2px;
+        }
+        .wallet-page-kicker {
+          margin: 0 0 8px;
+          color: #00a990;
+          font-size: 12px;
+          font-weight: 800;
+          letter-spacing: 0.14em;
+          text-transform: uppercase;
+        }
+        .wallet-page-heading h1 {
+          margin: 0;
+          color: #0b1e3d;
+          font-size: clamp(28px, 3vw, 38px);
+          line-height: 1.1;
+          font-weight: 900;
+        }
+        .wallet-page-description {
+          max-width: 620px;
+          margin: 10px 0 0;
+          color: #5a6a7a;
+          font-size: 14px;
+          line-height: 1.6;
+        }
+        .wallet-page-heading-icon {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          width: 54px;
+          height: 54px;
+          flex: 0 0 54px;
+          border-radius: 14px;
+          color: #0b1e3d;
+          background: #e2f8f4;
+        }
+        .wallet-driver-page {
+          display: grid;
+          grid-template-columns: minmax(0, 1.45fr) minmax(350px, 0.85fr);
+          align-items: start;
+          gap: 24px;
+        }
+        .wallet-driver-page .wallet-balance-card {
+          grid-column: 1;
+          margin-bottom: 0 !important;
+        }
+        .wallet-driver-page .wallet-notice {
+          grid-column: 1 / -1;
+        }
+        .wallet-driver-tools {
+          grid-column: 2;
+          grid-row: 2 / span 2;
+          min-width: 0;
+        }
+        .wallet-driver-tools > section:last-child {
+          margin-bottom: 0 !important;
+        }
+        .wallet-history {
+          grid-column: 1;
+          min-width: 0;
+        }
+        .wallet-page input:focus,
+        .wallet-page button:focus-visible {
+          outline: 3px solid rgba(0, 194, 168, 0.24);
+          outline-offset: 2px;
+        }
+        .spin { animation: spin 0.7s linear infinite; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        @media (max-width: 900px) {
+          .wallet-page {
+            padding: 24px 16px 52px !important;
+          }
+          .wallet-driver-page {
+            display: block;
+          }
+          .wallet-page-heading {
+            margin-bottom: 20px;
+          }
+          .wallet-page-heading h1 {
+            font-size: 30px;
+          }
+          .wallet-driver-page .wallet-balance-card {
+            margin-bottom: 22px !important;
+          }
+          .wallet-driver-tools {
+            margin-top: 22px;
+          }
+          .wallet-history {
+            margin-top: 22px;
+          }
+        }
+        @media (max-width: 560px) {
+          .wallet-page-heading-icon {
+            display: none;
+          }
+          .wallet-driver-tools > section {
+            padding: 16px !important;
+          }
+        }
+      `}</style>
     </main>
   );
 }

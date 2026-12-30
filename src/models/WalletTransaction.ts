@@ -8,7 +8,7 @@ import { Schema, model, models, Types, type InferSchemaType } from "mongoose";
  * - refund:     funds returned to the wallet.
  * - earning:    driver credited after a completed trip.
  * - referral_bonus: referral credit after a referred user's first completed trip.
- * - withdrawal: driver cashes out to bank/mobile wallet via Kashier Payouts.
+ * - withdrawal: admin-processed driver payout from the driver's wallet.
  */
 const WalletTransactionSchema = new Schema(
   {
@@ -71,13 +71,11 @@ const WalletTransactionSchema = new Schema(
       index: true,
     },
 
-    // ── Kashier (topup + withdrawal) ──
+    // ── Kashier payment sessions (top-ups and customer payments) ──
     kashierSessionId: { type: String },
     kashierOrderId: { type: String },
     kashierTransactionIds: { type: [String], default: [] },
     kashierRefundId: { type: String },
-    kashierPayoutId: { type: String },
-
     // ── Withdrawal destination (masked for display) ──
     payoutMethod: { type: String, enum: ["mobile_wallet", "bank"] },
     payoutDestination: { type: String },

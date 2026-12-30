@@ -11,9 +11,12 @@ import { creditReferralBonusIfEligible } from "@/lib/referral";
 import { normalizeSharedRidePassengers } from "@/lib/services/sharedRideManifest";
 import { notifyAdminsOfCompletedPaidTrip } from "@/lib/notifications/adminActivity";
 import { notifyPassengersOfNoShowTrips } from "@/lib/notifications/noShowTrip";
+import { settleTripEarning } from "@/lib/services/tripEarnings";
 import {
+  RIDE_ACTION_ALLOWED_STATUSES,
   getRideActionStatusDecision,
   shouldBlockRideActionForOpenIncident,
+  type RideActionName,
 } from "@/lib/rideActionGuards";
 import {
   getCompletableTripIds,
@@ -181,7 +184,7 @@ function pickupPinAttemptFilter(trip: PickupPinTrip, rideId: string) {
   const filter: Record<string, unknown> = {
     _id: trip._id,
     rideId,
-    status: { $in: ["confirmed", "active"] },
+    status: { $in: ["matched", "confirmed", "active"] },
     pinLockedUntil: trip.pinLockedUntil ?? null,
   };
   const conditions: Record<string, unknown>[] = [];
@@ -740,9 +743,13 @@ export async function POST(
           (confirmation: { status?: unknown }) =>
             confirmation?.status === "arrived",
         ));
+    const assignedMatchedRideStart =
+      action === "start_ride" &&
+      ride.status === "matched" &&
+      ride.driverId?.toString() === session.userId;
     const statusDecision = getRideActionStatusDecision(
       typeof action === "string" ? action : "",
-      ride.status,
+      assignedMatchedRideStart ? "confirmed" : ride.status,
       ride.hasOpenIncident === true,
       boardingIntent,
     );
@@ -753,6 +760,18 @@ export async function POST(
       );
     }
     if (statusDecision.kind === "idempotent") {
+      if (action === "end_ride" && Array.isArray(ride.passengers)) {
+        await Promise.all(
+          ride.passengers
+            .map((passenger: { tripId?: Types.ObjectId | string }) =>
+              passenger.tripId ? String(passenger.tripId) : null,
+            )
+            .filter((tripId: string | null): tripId is string => Boolean(tripId))
+            .map((completedTripId: string) =>
+              settleTripEarning(completedTripId),
+            ),
+        );
+      }
       return NextResponse.json({
         success: true,
         message: action === "start_ride" ? "Ride already started" : "Ride already completed",
@@ -945,7 +964,7 @@ export async function POST(
       const targetTrip = await Trip.findOne({
         _id: targetId,
         rideId: ride._id,
-        status: { $in: ["confirmed", "active"] },
+        status: { $in: ["matched", "confirmed", "active"] },
       })
         .select("userId status pinVersion pinFailedAttempts pinLockedUntil")
         .lean<PickupPinTrip | null>();
@@ -1098,7 +1117,9 @@ export async function POST(
       {
         _id: rideId,
         driverId: ride.driverId,
-        status: statusDecision.expectedStatus,
+        status: assignedMatchedRideStart
+          ? "matched"
+          : statusDecision.expectedStatus,
         ...incidentGuard,
         ...versionFilter,
       },
@@ -1122,7 +1143,11 @@ export async function POST(
       }
       const currentDecision = getRideActionStatusDecision(
         action,
-        currentRide.status,
+        action === "start_ride" &&
+          currentRide.status === "matched" &&
+          currentRide.driverId?.toString() === session.userId
+          ? "confirmed"
+          : currentRide.status,
         currentRide.hasOpenIncident === true,
         boardingIntent,
       );
@@ -1144,11 +1169,27 @@ export async function POST(
           { status: 409 },
         );
       }
+      if (currentDecision.kind === "allowed") {
+        return NextResponse.json(
+          {
+            success: false,
+            errorCode: "RIDE_ACTION_RETRY",
+            error: "Ride data changed while processing this action. Retry it.",
+            action,
+            currentStatus: currentRide.status,
+          },
+          { status: 409 },
+        );
+      }
       return NextResponse.json(
         {
           success: false,
           errorCode: "RIDE_ACTION_STATUS_CONFLICT",
           error: `Ride changed while processing action ${action}; current status is ${currentRide.status}.`,
+          action,
+          currentStatus: currentRide.status,
+          expectedStatuses:
+            RIDE_ACTION_ALLOWED_STATUSES[action as RideActionName],
         },
         { status: 409 },
       );
@@ -1162,6 +1203,16 @@ export async function POST(
       case "start_ride":
         // Log ride start for all trips
         await rideActions.logRideStarted(rideId, tripIds, driverId, safeMetadata);
+        await Trip.updateMany(
+          {
+            _id: { $in: tripIds },
+            rideId,
+            driverId,
+            paymentStatus: "paid",
+            status: { $in: ["matched", "confirmed"] },
+          },
+          { $set: { status: "active" } },
+        );
 
         const originLoc = startLocation;
         const rideDoc = await Ride.findById(rideId);
@@ -1947,6 +1998,11 @@ export async function POST(
 
         const completedTripIds = completedTrips.map((trip) => trip._id);
         if (completedTripIds.length > 0) {
+          await Promise.all(
+            completedTripIds.map((completedTripId) =>
+              settleTripEarning(String(completedTripId)),
+            ),
+          );
           await rideActions.logRideCompleted(
             rideId,
             completedTripIds,

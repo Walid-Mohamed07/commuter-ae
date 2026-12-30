@@ -8,9 +8,16 @@ type PickupPinData = {
   passengerNumber: number;
 };
 
+type PickupPinResult = {
+  tripId: string;
+  retry: number;
+  data: PickupPinData | null;
+};
+
 export default function PickupPinCard({ tripId }: { tripId: string }) {
   const { t } = useClientLocale();
-  const [data, setData] = useState<PickupPinData | null>(null);
+  const [result, setResult] = useState<PickupPinResult | null>(null);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -19,7 +26,7 @@ export default function PickupPinCard({ tripId }: { tripId: string }) {
       signal: controller.signal,
     })
       .then(async (response) => {
-        if (!response.ok) return null;
+        if (!response.ok) throw new Error("PICKUP_PIN_UNAVAILABLE");
         const result: unknown = await response.json();
         if (
           !result ||
@@ -38,17 +45,42 @@ export default function PickupPinCard({ tripId }: { tripId: string }) {
         };
       })
       .then((result) => {
-        if (!controller.signal.aborted) setData(result);
+        if (!controller.signal.aborted) {
+          setResult({ tripId, retry, data: result });
+        }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setData(null);
+        if (!controller.signal.aborted) {
+          setResult({ tripId, retry, data: null });
+        }
       });
 
     return () => controller.abort();
-  }, [tripId]);
+  }, [tripId, retry]);
 
-  if (!data) return null;
+  const currentResult =
+    result?.tripId === tripId && result.retry === retry ? result : null;
+  if (!currentResult) return null;
 
+  if (!currentResult.data) {
+    return (
+      <section
+        role="status"
+        className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"
+      >
+        <p className="m-0">{t("pickup_pin.unavailable")}</p>
+        <button
+          type="button"
+          onClick={() => setRetry((current) => current + 1)}
+          className="mt-2 font-bold underline"
+        >
+          {t("ride.refresh")}
+        </button>
+      </section>
+    );
+  }
+
+  const data = currentResult.data;
   return (
     <section
       aria-labelledby="pickup-pin-title"

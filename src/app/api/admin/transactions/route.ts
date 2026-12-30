@@ -101,7 +101,6 @@ export async function buildTxQuery(
     const or: Record<string, unknown>[] = [
       { description: { $regex: s, $options: "i" } },
       { kashierOrderId: s },
-      { kashierPayoutId: s },
       { kashierTransactionIds: s },
     ];
     if (Types.ObjectId.isValid(s)) {
@@ -145,8 +144,7 @@ export async function buildTxQuery(
     ];
   }
   if (f.paymentMethod) {
-    // Wallet method = ledger types that mutate wallet directly; Kashier method
-    // = topup/withdrawal/gateway-linked; mixed = payment_reserved/captured/released with paymentId.
+    // Wallet covers internal balance movements; Kashier covers gateway activity.
     if (f.paymentMethod === "wallet") {
       typeConstraints.push([
         "payment",
@@ -160,7 +158,6 @@ export async function buildTxQuery(
     } else if (f.paymentMethod === "kashier") {
       typeConstraints.push([
         "topup",
-        "withdrawal",
         "kashier_payment",
         "payment_refund_partial",
       ]);

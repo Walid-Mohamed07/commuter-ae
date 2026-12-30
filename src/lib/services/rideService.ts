@@ -245,6 +245,10 @@ async function createRide(matchResult: MatchResult) {
 
     const firstTrip = tripById.get(String(matchResult.passengers[0]?.tripId));
     const rideNumber = await getNextSequence("rideNumber", session);
+    const initialRideStatus =
+      matchResult.driverId && (!matchResult.status || matchResult.status === "matched")
+        ? "confirmed"
+        : matchResult.status || "matched";
     const rideDoc = new Ride({
       rideNumber,
       availabilityId: matchResult.availabilityId ?? null,
@@ -259,7 +263,7 @@ async function createRide(matchResult: MatchResult) {
         passengersForRide.map((passenger) => passenger.numberOfPassengers),
       ),
       passengerNumberSequence: passengersForRide.length,
-      status: matchResult.status || "matched",
+      status: initialRideStatus,
       totalCost: passengersForRide.reduce(
         (sum, p) => sum + (p.tripCost || 0),
         0,
@@ -299,7 +303,7 @@ async function createRide(matchResult: MatchResult) {
         {
           $set: {
             rideId: rideDoc._id,
-            status: "matched",
+            status: initialRideStatus,
             driverId: matchResult.driverId,
             seatNumbers: assigned?.seatNumbers ?? [],
           },

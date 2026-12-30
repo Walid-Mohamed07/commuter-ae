@@ -1,9 +1,7 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { WithdrawalRequest } from "@/models/WithdrawalRequest";
 import { z } from "zod";
-import type { Types } from "mongoose";
+import { rejectWithdrawalRequest } from "@/lib/wallet/wallet";
 
 const RejectSchema = z.object({
   reason: z.string().min(5, "Reason must be at least 5 characters"),
@@ -30,30 +28,17 @@ export async function POST(
       );
     }
 
-    await connectDB();
+    const { request: withdrawalReq, wallet } = await rejectWithdrawalRequest(
+      id,
+      session.userId,
+      parsed.data.reason,
+    );
 
-    const withdrawalReq = await WithdrawalRequest.findById(id);
-    if (!withdrawalReq) {
-      return NextResponse.json(
-        { error: "Withdrawal request not found" },
-        { status: 404 }
-      );
-    }
-
-    if (withdrawalReq.status !== "pending") {
-      return NextResponse.json(
-        { error: `Cannot reject request with status: ${withdrawalReq.status}` },
-        { status: 400 }
-      );
-    }
-
-    withdrawalReq.status = "rejected";
-    withdrawalReq.rejectionReason = parsed.data.reason;
-    withdrawalReq.resolvedBy = session.userId as unknown as Types.ObjectId;
-    withdrawalReq.resolvedAt = new Date();
-    await withdrawalReq.save();
-
-    return NextResponse.json({ success: true });
+    return NextResponse.json({
+      success: true,
+      status: withdrawalReq.status,
+      pendingWithdrawalAmount: wallet?.pendingWithdrawalAmount ?? 0,
+    });
   } catch (error: unknown) {
     console.error("POST /api/admin/payouts/[id]/reject error:", error);
     return NextResponse.json(

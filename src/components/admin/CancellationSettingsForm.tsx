@@ -75,6 +75,7 @@ export default function CancellationSettingsForm() {
   const [defaultWithdrawalLimit, setDefaultWithdrawalLimit] =
     useState<string>("");
   const [expressWithdrawalFee, setExpressWithdrawalFee] = useState<number>(100);
+  const [payoutDaysOfWeek, setPayoutDaysOfWeek] = useState<number[]>([1]); // Monday
   const [availabilityLockTime, setAvailabilityLockTime] =
     useState<string>("17:00");
   const [nomatchCutoffTime, setNomatchCutoffTime] =
@@ -113,6 +114,7 @@ export default function CancellationSettingsForm() {
             : "",
         );
         setExpressWithdrawalFee(json.data.expressWithdrawalFee ?? 100);
+        setPayoutDaysOfWeek(json.data.payoutDaysOfWeek ?? [1]);
         setAvailabilityLockTime(json.data.availabilityLockTime ?? "17:00");
         setNomatchCutoffTime(json.data.nomatchCutoffTime ?? "23:00");
         setBroadcastOriginEnabled(json.data.broadcastOriginFilter?.enabled ?? true);
@@ -191,6 +193,7 @@ export default function CancellationSettingsForm() {
               ? null
               : Number(defaultWithdrawalLimit),
           expressWithdrawalFee: Number(expressWithdrawalFee),
+          payoutDaysOfWeek,
           availabilityLockTime,
           nomatchCutoffTime,
           broadcastOriginFilter: {
@@ -427,7 +430,7 @@ export default function CancellationSettingsForm() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-xl">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-xl mb-6">
             <AdminFormField label="Global Reserve Amount (Floor, EGP)">
               <input
                 type="number"
@@ -460,6 +463,54 @@ export default function CancellationSettingsForm() {
                 className="w-full bg-[var(--color-panel)] border border-[var(--color-border)] rounded-xl px-4 py-2.5 text-[var(--color-primary)] focus:outline-none focus:border-[var(--color-secondary)]"
                 required
               />
+            </AdminFormField>
+          </div>
+
+          {/* Payout Days */}
+          <div className="max-w-2xl">
+            <AdminFormField label="Payout Days (Days when withdrawal processing is allowed)">
+              <div className="flex flex-wrap gap-3">
+                {[
+                  { value: 0, label: "Sun" },
+                  { value: 1, label: "Mon" },
+                  { value: 2, label: "Tue" },
+                  { value: 3, label: "Wed" },
+                  { value: 4, label: "Thu" },
+                  { value: 5, label: "Fri" },
+                  { value: 6, label: "Sat" },
+                ].map((day) => (
+                  <label
+                    key={day.value}
+                    className={`
+                      flex items-center justify-center px-4 py-2.5 rounded-lg cursor-pointer font-medium text-sm transition-all border-2
+                      ${
+                        payoutDaysOfWeek.includes(day.value)
+                          ? "bg-[var(--color-secondary)] border-[var(--color-secondary)] text-white"
+                          : "bg-[var(--color-panel)] border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-secondary)]"
+                      }
+                    `}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={payoutDaysOfWeek.includes(day.value)}
+                      onChange={(e) => {
+                        if (e.target.checked) {
+                          setPayoutDaysOfWeek([...payoutDaysOfWeek, day.value].sort((a, b) => a - b));
+                        } else {
+                          if (payoutDaysOfWeek.length > 1) {
+                            setPayoutDaysOfWeek(payoutDaysOfWeek.filter((d) => d !== day.value));
+                          }
+                        }
+                      }}
+                      className="sr-only"
+                    />
+                    {day.label}
+                  </label>
+                ))}
+              </div>
+              <p className="text-xs text-[var(--color-muted)] mt-2">
+                Normal withdrawals can only be processed on these days. Express withdrawals (with fees) are allowed any day.
+              </p>
             </AdminFormField>
           </div>
           <SectionSaveButton saving={saving} />

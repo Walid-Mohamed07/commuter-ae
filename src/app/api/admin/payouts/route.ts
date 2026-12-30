@@ -2,11 +2,10 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { connectDB } from "@/lib/db/mongoose";
 import { WithdrawalRequest } from "@/models/WithdrawalRequest";
-import { Driver } from "@/models/Driver";
+import { Wallet } from "@/models/Wallet";
 import { User } from "@/models/User";
 import { AdminSettings } from "@/models/AdminSettings";
-
-export const dynamic = "force-dynamic";
+import type { Types } from "mongoose";
 
 export async function GET(request: Request) {
   const session = await getSession();
@@ -15,10 +14,10 @@ export async function GET(request: Request) {
   }
 
   try {
-    await connectDB();
-
     const { searchParams } = new URL(request.url);
-    const statusFilter = searchParams.get("status") || "pending";
+    const statusFilter = searchParams.get("status");
+
+    await connectDB();
 
     const match: Record<string, unknown> = {};
     if (statusFilter && statusFilter !== "all") {
@@ -30,7 +29,7 @@ export async function GET(request: Request) {
       .lean();
 
     const driverIds = requests.map((r) => r.driverId);
-    const drivers = await Driver.find({
+    const wallets = await Wallet.find({
       userId: { $in: driverIds },
     }).lean();
     const users = await User.find({
@@ -40,21 +39,20 @@ export async function GET(request: Request) {
     const settings = await AdminSettings.findOne().lean();
     const reserveAmount = settings?.walletReserveAmount ?? 200;
 
-    const driverMap = new Map(
-      drivers.map((d) => [String(d.userId), d])
+    const walletMap = new Map(
+      wallets.map((w: { userId: unknown }) => [String(w.userId), w])
     );
-    const userMap = new Map(users.map((u) => [String(u._id), u]));
+    const userMap = new Map(users.map((u: { _id: unknown }) => [String(u._id), u]));
 
     const enriched = await Promise.all(
       requests.map(async (req) => {
         const driverId = String(req.driverId);
-        const driver = driverMap.get(driverId);
         const user = userMap.get(driverId);
 
         const pendingWithdrawals = await WithdrawalRequest.aggregate([
           {
             $match: {
-              driverId: req.driverId,
+              driverId: req.driverId as unknown as Types.ObjectId,
               status: { $in: ["pending", "processing"] },
               _id: { $ne: req._id },
             },
@@ -63,19 +61,21 @@ export async function GET(request: Request) {
         ]);
 
         const pendingAmount = pendingWithdrawals[0]?.total ?? 0;
-        const wallet = driver?.wallet ?? { balance: 0 };
+        const wallet = walletMap.get(driverId) ?? { balanceEgp: 0 };
         const availableBalance = Math.max(
           0,
-          wallet.balance - reserveAmount - pendingAmount
+          (wallet as { balanceEgp: number }).balanceEgp - reserveAmount - pendingAmount
         );
+
+        const userRecord = user as unknown as { name?: string; email?: string; phone?: string; userNumber?: number };
 
         return {
           id: String(req._id),
           driverId,
-          driverName: user?.name ?? "Unknown",
-          driverEmail: user?.email ?? "",
-          driverPhone: user?.phone ?? "",
-          driverUserNumber: user?.userNumber ?? null,
+          driverName: userRecord?.name ?? "Unknown",
+          driverEmail: userRecord?.email ?? "",
+          driverPhone: userRecord?.phone ?? "",
+          driverUserNumber: userRecord?.userNumber ?? null,
           amountEgp: req.amountEgp,
           fee: req.fee ?? 0,
           netAmount: req.netAmount,
@@ -89,7 +89,7 @@ export async function GET(request: Request) {
           processedAt: req.processedAt?.toISOString() ?? null,
           resolvedAt: req.resolvedAt?.toISOString() ?? null,
           wallet: {
-            balanceEgp: wallet.balance,
+            balanceEgp: (wallet as { balanceEgp: number }).balanceEgp,
             reserveAmount,
             pendingWithdrawalAmount: pendingAmount,
             availableBalance,

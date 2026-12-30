@@ -4,6 +4,30 @@ import { connectDB } from "@/lib/db/mongoose";
 import { Driver } from "@/models/Driver";
 import { normalizePlainText, validateMutationRequest } from "@/lib/security/request";
 
+type DriverPaymentMethod = {
+  type?: "instapay" | "wallet" | "bank";
+  details?: {
+    phone?: string;
+    accountNumber?: string;
+    bankName?: string;
+    accountHolderName?: string;
+  };
+};
+
+function legacyPayoutFields(paymentMethod?: DriverPaymentMethod | null) {
+  return {
+    payoutMethod: paymentMethod?.type
+      ? paymentMethod.type === "bank"
+        ? "bank"
+        : "mobile_wallet"
+      : null,
+    payoutMobile: paymentMethod?.details?.phone ?? "",
+    payoutBankName: paymentMethod?.details?.bankName ?? "",
+    payoutAccountNumber: paymentMethod?.details?.accountNumber ?? "",
+    payoutAccountHolder: paymentMethod?.details?.accountHolderName ?? "",
+  };
+}
+
 export async function GET() {
   const session = await getSession();
   if (!session || session.role !== "driver") {
@@ -12,22 +36,16 @@ export async function GET() {
 
   await connectDB();
   const driver = await Driver.findOne({ userId: session.userId })
-    .select(
-      "payoutMethod payoutMobile payoutBankName payoutAccountNumber payoutAccountHolder",
-    )
+    .select("paymentMethod")
     .lean();
 
   if (!driver) {
     return NextResponse.json({ error: "Driver not found." }, { status: 404 });
   }
 
-  return NextResponse.json({
-    payoutMethod: driver.payoutMethod ?? null,
-    payoutMobile: driver.payoutMobile ?? "",
-    payoutBankName: driver.payoutBankName ?? "",
-    payoutAccountNumber: driver.payoutAccountNumber ?? "",
-    payoutAccountHolder: driver.payoutAccountHolder ?? "",
-  });
+  return NextResponse.json(
+    legacyPayoutFields(driver.paymentMethod as DriverPaymentMethod | null),
+  );
 }
 
 export async function PATCH(req: NextRequest) {
@@ -54,7 +72,7 @@ export async function PATCH(req: NextRequest) {
     );
   }
 
-  const update: Record<string, unknown> = { payoutMethod: method };
+  let paymentMethod: DriverPaymentMethod;
 
   if (method === "mobile_wallet") {
     const mobile = String(body.payoutMobile ?? "").replace(/\D/g, "");
@@ -64,10 +82,7 @@ export async function PATCH(req: NextRequest) {
         { status: 400 },
       );
     }
-    update.payoutMobile = mobile;
-    update.payoutBankName = undefined;
-    update.payoutAccountNumber = undefined;
-    update.payoutAccountHolder = undefined;
+    paymentMethod = { type: "wallet", details: { phone: mobile } };
   } else {
     const bankName = normalizePlainText(body.payoutBankName, { maxLength: 100 });
     const accountNumber =
@@ -83,32 +98,26 @@ export async function PATCH(req: NextRequest) {
         { status: 400 },
       );
     }
-    update.payoutBankName = bankName;
-    update.payoutAccountNumber = accountNumber;
-    update.payoutAccountHolder = accountHolder;
-    update.payoutMobile = undefined;
+    paymentMethod = {
+      type: "bank",
+      details: { bankName, accountNumber, accountHolderName: accountHolder },
+    };
   }
 
   await connectDB();
   const driver = await Driver.findOneAndUpdate(
     { userId: session.userId },
-    update,
+    { paymentMethod: { ...paymentMethod, updatedAt: new Date() } },
     { returnDocument: "after" },
   )
-    .select(
-      "payoutMethod payoutMobile payoutBankName payoutAccountNumber payoutAccountHolder",
-    )
+    .select("paymentMethod")
     .lean();
 
   if (!driver) {
     return NextResponse.json({ error: "Driver not found." }, { status: 404 });
   }
 
-  return NextResponse.json({
-    payoutMethod: driver.payoutMethod,
-    payoutMobile: driver.payoutMobile ?? "",
-    payoutBankName: driver.payoutBankName ?? "",
-    payoutAccountNumber: driver.payoutAccountNumber ?? "",
-    payoutAccountHolder: driver.payoutAccountHolder ?? "",
-  });
+  return NextResponse.json(
+    legacyPayoutFields(driver.paymentMethod as DriverPaymentMethod | null),
+  );
 }

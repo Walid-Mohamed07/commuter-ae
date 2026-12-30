@@ -16,6 +16,24 @@ const PaymentMethodSchema = z.object({
   }),
 });
 
+export async function GET() {
+  const session = await getSession();
+  if (!session || session.role !== "driver") {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  await connectDB();
+  const driver = await Driver.findOne({ userId: session.userId })
+    .select("paymentMethod")
+    .lean();
+
+  if (!driver) {
+    return NextResponse.json({ error: "Driver profile not found" }, { status: 404 });
+  }
+
+  return NextResponse.json({ paymentMethod: driver.paymentMethod ?? null });
+}
+
 export async function PUT(request: Request) {
   const session = await getSession();
   if (!session || session.role !== "driver") {
@@ -63,28 +81,18 @@ export async function PUT(request: Request) {
     }
 
     // Update payment method
-    if (!driver.wallet) {
-      driver.wallet = {
-        balance: 0,
-        totalEarnings: 0,
-        totalWithdrawn: 0,
-        paymentMethod: {
-          type,
-          details,
-          updatedAt: new Date(),
-        },
-      };
-    } else {
-      driver.wallet.paymentMethod = {
-        type,
-        details,
-        updatedAt: new Date(),
-      };
-    }
+    driver.paymentMethod = {
+      type,
+      details,
+      updatedAt: new Date(),
+    };
 
     await driver.save();
 
-    return NextResponse.json({ success: true });
+    return NextResponse.json({
+      success: true,
+      paymentMethod: driver.paymentMethod ?? null,
+    });
   } catch (error: unknown) {
     console.error("PUT /api/driver/wallet/payment-method error:", error);
     return NextResponse.json(

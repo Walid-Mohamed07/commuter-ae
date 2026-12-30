@@ -349,125 +349,6 @@ export async function creditDriverEarning(
   }
 }
 
-/** Reserve funds for a driver withdrawal (pending until Kashier confirms). */
-export async function reserveWithdrawal(
-  userId: string,
-  amountEgp: number,
-  opts: {
-    description: string;
-    payoutMethod: "mobile_wallet" | "bank";
-    payoutDestination: string;
-  },
-): Promise<{ transactionId: string; balanceAfterEgp: number } | null> {
-  await connectDB();
-  const uid = objectId(userId, "userId");
-  const safeAmount = amount(amountEgp);
-  const safeDescription = description(opts.description);
-  const safeDestination = description(opts.payoutDestination);
-  const session = await mongoose.startSession();
-  let result: { transactionId: string; balanceAfterEgp: number } | null = null;
-
-  try {
-    await session.withTransaction(async () => {
-      const wallet = await Wallet.findOneAndUpdate(
-        { userId: uid, status: "active", balanceEgp: { $gte: safeAmount } },
-        {
-          $inc: { balanceEgp: -safeAmount, totalDebitedEgp: safeAmount },
-          $set: { lastTransactionAt: new Date() },
-        },
-        { returnDocument: "after", session, runValidators: true },
-      );
-      if (!wallet) return;
-
-      const [tx] = await WalletTransaction.create(
-        [
-          {
-            userId: uid,
-            type: "withdrawal",
-            amountEgp: safeAmount,
-            status: "pending",
-            description: safeDescription,
-            balanceAfterEgp: wallet.balanceEgp,
-            payoutMethod: opts.payoutMethod,
-            payoutDestination: safeDestination,
-          },
-        ],
-        { session },
-      );
-      result = {
-        transactionId: String(tx._id),
-        balanceAfterEgp: wallet.balanceEgp,
-      };
-    });
-    return result;
-  } finally {
-    await session.endSession();
-  }
-}
-
-export async function completeWithdrawal(
-  transactionId: string,
-  kashierPayoutId?: string,
-): Promise<boolean> {
-  await connectDB();
-  objectId(transactionId, "transactionId");
-  if (
-    kashierPayoutId !== undefined &&
-    (typeof kashierPayoutId !== "string" ||
-      !kashierPayoutId.trim() ||
-      kashierPayoutId.length > 200)
-  )
-    throw new TypeError("Invalid Kashier payout id");
-  const update: Record<string, unknown> = { status: "completed" };
-  if (kashierPayoutId) update.kashierPayoutId = kashierPayoutId;
-
-  const tx = await WalletTransaction.findOneAndUpdate(
-    { _id: transactionId, type: "withdrawal", status: "pending" },
-    update,
-  );
-  return Boolean(tx);
-}
-
-export async function refundWithdrawal(
-  transactionId: string,
-): Promise<boolean> {
-  await connectDB();
-  objectId(transactionId, "transactionId");
-  const session = await mongoose.startSession();
-  let refunded = false;
-
-  try {
-    await session.withTransaction(async () => {
-      const tx = await WalletTransaction.findOneAndUpdate(
-        { _id: transactionId, type: "withdrawal", status: "pending" },
-        { $set: { status: "failed" } },
-        { returnDocument: "after", session },
-      );
-      if (!tx) return;
-
-      const wallet = await Wallet.findOneAndUpdate(
-        { userId: tx.userId },
-        {
-          $inc: { balanceEgp: tx.amountEgp, totalDebitedEgp: -tx.amountEgp },
-          $set: { lastTransactionAt: new Date() },
-        },
-        { returnDocument: "after", session },
-      );
-      if (!wallet) throw new Error("Withdrawal wallet not found");
-
-      await WalletTransaction.updateOne(
-        { _id: tx._id, status: "failed" },
-        { $set: { balanceAfterEgp: wallet.balanceEgp } },
-        { session },
-      );
-      refunded = true;
-    });
-    return refunded;
-  } finally {
-    await session.endSession();
-  }
-}
-
 /**
  * Reserve wallet funds for an in-flight mixed payment. Atomic: succeeds only
  * when `balanceEgp - reservedBalanceEgp >= amount`. Writes a
@@ -1043,28 +924,51 @@ export async function rejectWithdrawalRequest(
   const reqOid = new Types.ObjectId(requestId);
   const adminOid = new Types.ObjectId(adminUserId);
 
-  const request = await WithdrawalRequest.findById(reqOid);
-  if (!request) {
-    throw new Error("Withdrawal request not found.");
-  }
-  if (request.status !== "pending") {
-    throw new Error("This request was already resolved.");
+  const session = await mongoose.startSession();
+  let result;
+  try {
+    result = await session.withTransaction(async () => {
+      const request = await WithdrawalRequest.findOneAndUpdate(
+        { _id: reqOid, status: "pending" },
+        {
+          $set: {
+            status: "rejected",
+            resolvedAt: new Date(),
+            resolvedBy: adminOid,
+            rejectionReason: reason || null,
+          },
+        },
+        { returnDocument: "after", session, runValidators: true },
+      );
+      if (!request) {
+        const exists = await WithdrawalRequest.exists({ _id: reqOid }).session(
+          session,
+        );
+        throw new Error(
+          exists ? "This request was already resolved." : "Withdrawal request not found.",
+        );
+      }
+
+      const wallet = await Wallet.findOneAndUpdate(
+        {
+          userId: request.driverId,
+          pendingWithdrawalAmount: { $gte: request.amountEgp },
+        },
+        {
+          $inc: { pendingWithdrawalAmount: -request.amountEgp },
+          $set: { lastTransactionAt: new Date() },
+        },
+        { returnDocument: "after", session, runValidators: true },
+      );
+      if (!wallet) throw new Error("Held withdrawal balance was not found.");
+      return { request, wallet };
+    });
+  } finally {
+    await session.endSession();
   }
 
-  const updatedWallet = await Wallet.findOneAndUpdate(
-    { userId: request.driverId },
-    {
-      $inc: { pendingWithdrawalAmount: -request.amountEgp },
-      $set: { lastTransactionAt: new Date() },
-    },
-    { returnDocument: "after" },
-  );
-
-  request.status = "rejected";
-  request.resolvedAt = new Date();
-  request.resolvedBy = adminOid;
-  request.rejectionReason = reason || null;
-  await request.save();
+  if (!result) throw new Error("Withdrawal rejection did not complete.");
+  const { request, wallet } = result;
 
   await createNotification({
     userId: request.driverId,
@@ -1078,7 +982,7 @@ export async function rejectWithdrawalRequest(
     },
   });
 
-  return { request, wallet: updatedWallet };
+  return { request, wallet };
 }
 
 /**
@@ -1092,29 +996,45 @@ export async function cancelWithdrawalRequest(
   const reqOid = new Types.ObjectId(requestId);
   const driverOid = new Types.ObjectId(driverUserId);
 
-  const request = await WithdrawalRequest.findOne({
-    _id: reqOid,
-    driverId: driverOid,
-  });
-  if (!request) {
-    throw new Error("Withdrawal request not found.");
+  const session = await mongoose.startSession();
+  let result;
+  try {
+    result = await session.withTransaction(async () => {
+      const request = await WithdrawalRequest.findOneAndUpdate(
+        { _id: reqOid, driverId: driverOid, status: "pending" },
+        { $set: { status: "cancelled", resolvedAt: new Date() } },
+        { returnDocument: "after", session, runValidators: true },
+      );
+      if (!request) {
+        const exists = await WithdrawalRequest.exists({
+          _id: reqOid,
+          driverId: driverOid,
+        }).session(session);
+        throw new Error(
+          exists
+            ? "This request can no longer be cancelled."
+            : "Withdrawal request not found.",
+        );
+      }
+
+      const wallet = await Wallet.findOneAndUpdate(
+        {
+          userId: driverOid,
+          pendingWithdrawalAmount: { $gte: request.amountEgp },
+        },
+        {
+          $inc: { pendingWithdrawalAmount: -request.amountEgp },
+          $set: { lastTransactionAt: new Date() },
+        },
+        { returnDocument: "after", session, runValidators: true },
+      );
+      if (!wallet) throw new Error("Held withdrawal balance was not found.");
+      return { request, wallet };
+    });
+  } finally {
+    await session.endSession();
   }
-  if (request.status !== "pending") {
-    throw new Error("This request can no longer be cancelled.");
-  }
 
-  const updatedWallet = await Wallet.findOneAndUpdate(
-    { userId: driverOid },
-    {
-      $inc: { pendingWithdrawalAmount: -request.amountEgp },
-      $set: { lastTransactionAt: new Date() },
-    },
-    { returnDocument: "after" },
-  );
-
-  request.status = "cancelled";
-  request.resolvedAt = new Date();
-  await request.save();
-
-  return { request, wallet: updatedWallet };
+  if (!result) throw new Error("Withdrawal cancellation did not complete.");
+  return result;
 }

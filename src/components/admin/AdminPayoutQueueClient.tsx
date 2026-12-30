@@ -602,18 +602,44 @@ export default function AdminPayoutQueueClient() {
               >
                 Cancel
               </button>
+              {processModalItem.status === "pending" && (
+                <button
+                  onClick={() => {
+                    setRejectModalItem(processModalItem);
+                    setProcessModalItem(null);
+                  }}
+                  disabled={actionBusyId === processModalItem.id}
+                  style={{
+                    padding: "10px 20px",
+                    backgroundColor: "var(--color-danger)",
+                    color: "#fff",
+                    border: "none",
+                    borderRadius: "8px",
+                    fontSize: "14px",
+                    fontWeight: 600,
+                    cursor: actionBusyId === processModalItem.id ? "not-allowed" : "pointer",
+                    opacity: actionBusyId === processModalItem.id ? 0.5 : 1,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "8px",
+                  }}
+                >
+                  <XCircle size={16} />
+                  Reject
+                </button>
+              )}
               <button
                 onClick={() => handleProcess(processModalItem)}
-                disabled={actionBusyId === processModalItem.id}
+                disabled={actionBusyId === processModalItem.id || processModalItem.status !== "pending"}
                 style={{
                   padding: "10px 20px",
-                  backgroundColor: "var(--color-secondary)",
-                  color: "#fff",
-                  border: "none",
+                  backgroundColor: processModalItem.status !== "pending" ? "var(--color-surface)" : "var(--color-secondary)",
+                  color: processModalItem.status !== "pending" ? "var(--color-text-secondary)" : "#fff",
+                  border: processModalItem.status !== "pending" ? "1px solid var(--color-border)" : "none",
                   borderRadius: "8px",
                   fontSize: "14px",
                   fontWeight: 600,
-                  cursor: actionBusyId === processModalItem.id ? "not-allowed" : "pointer",
+                  cursor: actionBusyId === processModalItem.id || processModalItem.status !== "pending" ? "not-allowed" : "pointer",
                   opacity: actionBusyId === processModalItem.id ? 0.5 : 1,
                   display: "flex",
                   alignItems: "center",
@@ -625,7 +651,7 @@ export default function AdminPayoutQueueClient() {
                 ) : (
                   <>
                     <CheckCircle2 size={16} />
-                    Confirm Transfer
+                    {processModalItem.status !== "pending" ? "View Only" : "Confirm Transfer"}
                   </>
                 )}
               </button>

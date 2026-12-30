@@ -32,6 +32,7 @@ export async function PUT(req: NextRequest) {
       walletReserveAmount,
       defaultWithdrawalLimit,
       expressWithdrawalFee,
+      payoutDaysOfWeek,
       availabilityLockTime,
       nomatchCutoffTime,
       cancellationTiers,
@@ -73,6 +74,18 @@ export async function PUT(req: NextRequest) {
     ) {
       return NextResponse.json(
         { error: "expressWithdrawalFee must be a non-negative number." },
+        { status: 400 },
+      );
+    }
+
+    if (
+      payoutDaysOfWeek !== undefined &&
+      (!Array.isArray(payoutDaysOfWeek) ||
+        payoutDaysOfWeek.length === 0 ||
+        !payoutDaysOfWeek.every((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+    ) {
+      return NextResponse.json(
+        { error: "payoutDaysOfWeek must be an array of integers 0-6 (0=Sunday, 6=Saturday)." },
         { status: 400 },
       );
     }
@@ -162,6 +175,7 @@ export async function PUT(req: NextRequest) {
           walletReserveAmount,
           defaultWithdrawalLimit: defaultWithdrawalLimit ?? null,
           ...(expressWithdrawalFee !== undefined && { expressWithdrawalFee }),
+          ...(payoutDaysOfWeek !== undefined && { payoutDaysOfWeek }),
           availabilityLockTime,
           nomatchCutoffTime,
           ...(cancellationTiers && { cancellationTiers }),

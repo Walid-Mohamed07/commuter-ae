@@ -176,6 +176,7 @@ export default function DriverRideInteractiveClient({
   const [loadingAction, setLoadingAction] = useState<string | null>(null);
   const [navigationErrorByStation, setNavigationErrorByStation] = useState<Record<number, string>>({});
   const [rideActionError, setRideActionError] = useState<string | null>(null);
+  const [rideActionConflict, setRideActionConflict] = useState(false);
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
   const [reportType, setReportType] = useState("vehicle_breakdown");
   const [reportNote, setReportNote] = useState("");
@@ -184,6 +185,37 @@ export default function DriverRideInteractiveClient({
   const [withdrawSubmitting, setWithdrawSubmitting] = useState(false);
   const [incidentWithdrawn, setIncidentWithdrawn] = useState(false);
   const isRideTerminal = ride.status === "cancelled" || ride.status === "completed";
+
+  const handleRideActionStatusConflict = (error: unknown) => {
+    if (
+      !(error instanceof Error) ||
+      error.message !== "RIDE_ACTION_STATUS_CONFLICT"
+    ) {
+      return false;
+    }
+
+    setRideActionConflict(true);
+    setRideActionError(t("ride.action_status_conflict"));
+    return true;
+  };
+
+  const postRideAction = async (body: Record<string, unknown>) => {
+    const send = () =>
+      fetch(`/api/actions/ride/${ride.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    let response = await send();
+    if (response.status === 409) {
+      const responseData = await response.clone().json().catch(() => null);
+      if (responseData?.errorCode === "RIDE_ACTION_RETRY") {
+        response = await send();
+      }
+    }
+    return response;
+  };
 
   useEffect(() => {
     const updateClock = () => setClockNow(Date.now());
@@ -436,6 +468,7 @@ export default function DriverRideInteractiveClient({
   const handleStartRide = async () => {
     setLoadingAction("start");
     setRideActionError(null);
+    setRideActionConflict(false);
     let loc: GeoPoint | null = null;
     try {
       if (typeof window !== "undefined" && "geolocation" in navigator) {
@@ -457,13 +490,9 @@ export default function DriverRideInteractiveClient({
     }
 
     try {
-      const response = await fetch(`/api/actions/ride/${ride.id}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const response = await postRideAction({
           action: "start_ride",
           metadata: { currentLocation: loc },
-        }),
       });
       if (!response.ok) {
         const errorData = await response.json().catch(() => null);
@@ -472,15 +501,17 @@ export default function DriverRideInteractiveClient({
         );
       }
     } catch (err) {
-      setRideActionError(
-        err instanceof Error && err.message === "INCIDENT_OPEN"
-          ? t("driver.incident.paused")
-          : err instanceof TypeError
-          ? t("ride.action_network_error")
-          : err instanceof Error
-            ? err.message
-            : t("ride.start_error"),
-      );
+      if (!handleRideActionStatusConflict(err)) {
+        setRideActionError(
+          err instanceof Error && err.message === "INCIDENT_OPEN"
+            ? t("driver.incident.paused")
+            : err instanceof TypeError
+            ? t("ride.action_network_error")
+            : err instanceof Error
+              ? err.message
+              : t("ride.start_error"),
+        );
+      }
       setLoadingAction(null);
       return;
     }
@@ -544,6 +575,7 @@ export default function DriverRideInteractiveClient({
     }
 
     setLoadingAction(`confirm-${stationIndex}`);
+    setRideActionConflict(false);
     try {
       const confirmations = boardingPassengersForStation.map((passenger) => ({
         tripId: passenger.tripId,
@@ -557,10 +589,7 @@ export default function DriverRideInteractiveClient({
         (confirmation) => confirmation.status === "arrived",
       );
 
-      const res = await fetch(`/api/actions/ride/${ride.id}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const res = await postRideAction({
           action: "station_arrived",
           stationIndex,
           stationName,
@@ -568,7 +597,6 @@ export default function DriverRideInteractiveClient({
             ? { pin: arrivalConfirmations[0].pin }
             : {}),
           metadata: { confirmations },
-        }),
       });
 
       const responseData = await res.json().catch(() => null);
@@ -708,21 +736,23 @@ export default function DriverRideInteractiveClient({
       if (nextStationStep) await handleGoToLocation(nextStationStep);
     } catch (err) {
       const errorCode = err instanceof Error ? err.message : "";
-      setRideActionError(
-        errorCode === "INCIDENT_OPEN"
-          ? t("driver.incident.paused")
-          : errorCode === "SEATS_UNAVAILABLE"
-          ? t("ride.seats_unavailable")
-          : errorCode === "PICKUP_PIN_INVALID"
-          ? t("pickup_pin.invalid")
-          : errorCode === "PICKUP_PIN_LOCKED"
-            ? t("pickup_pin.locked")
-            : errorCode === "PICKUP_PIN_REQUIRED"
-              ? t("pickup_pin.required")
-                : err instanceof TypeError
-                ? t("pickup_pin.network_error")
-                : t("ride.confirm_station_error", { stationIndex }),
-      );
+      if (!handleRideActionStatusConflict(err)) {
+        setRideActionError(
+          errorCode === "INCIDENT_OPEN"
+            ? t("driver.incident.paused")
+            : errorCode === "SEATS_UNAVAILABLE"
+              ? t("ride.seats_unavailable")
+              : errorCode === "PICKUP_PIN_INVALID"
+                ? t("pickup_pin.invalid")
+                : errorCode === "PICKUP_PIN_LOCKED"
+                  ? t("pickup_pin.locked")
+                  : errorCode === "PICKUP_PIN_REQUIRED"
+                    ? t("pickup_pin.required")
+                    : err instanceof TypeError
+                      ? t("pickup_pin.network_error")
+                      : t("ride.confirm_station_error", { stationIndex }),
+        );
+      }
     } finally {
       setLoadingAction(null);
     }
@@ -734,16 +764,13 @@ export default function DriverRideInteractiveClient({
   ) => {
     setLoadingAction(`no-show-arrival-${passenger.tripId}`);
     setRideActionError(null);
+    setRideActionConflict(false);
     try {
-      const response = await fetch(`/api/actions/ride/${ride.id}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const response = await postRideAction({
           action: "confirm_no_show_arrival",
           tripId: passenger.tripId,
           stationIndex: step.stationIndex,
           stationName: step.name,
-        }),
       });
       const data = await response.json().catch(() => null);
       if (!response.ok) {
@@ -759,15 +786,17 @@ export default function DriverRideInteractiveClient({
       }));
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
-      setRideActionError(
-        code === "INCIDENT_OPEN"
-          ? t("driver.incident.paused")
-          : code === "PASSENGER_NOT_WAITING"
-            ? t("driver.no_show_arrival_unavailable")
-            : error instanceof TypeError
-              ? t("ride.action_network_error")
-              : t("driver.no_show_arrival_error"),
-      );
+      if (!handleRideActionStatusConflict(error)) {
+        setRideActionError(
+          code === "INCIDENT_OPEN"
+            ? t("driver.incident.paused")
+            : code === "PASSENGER_NOT_WAITING"
+              ? t("driver.no_show_arrival_unavailable")
+              : error instanceof TypeError
+                ? t("ride.action_network_error")
+                : t("driver.no_show_arrival_error"),
+        );
+      }
     } finally {
       setLoadingAction(null);
     }
@@ -776,6 +805,7 @@ export default function DriverRideInteractiveClient({
   const handleCloseRide = async () => {
     setLoadingAction("close");
     setRideActionError(null);
+    setRideActionConflict(false);
     let loc: GeoPoint | null = null;
     try {
       if (typeof window !== "undefined" && "geolocation" in navigator) {
@@ -797,27 +827,27 @@ export default function DriverRideInteractiveClient({
     }
 
     try {
-      const response = await fetch(`/api/actions/ride/${ride.id}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const response = await postRideAction({
           action: "end_ride",
           metadata: { currentLocation: loc },
-        }),
       });
       if (!response.ok) {
         const errorData = await response.json().catch(() => null);
-        throw new Error(errorData?.error || t("ride.end_error"));
+        throw new Error(
+          errorData?.errorCode || errorData?.error || t("ride.end_error"),
+        );
       }
     } catch (err) {
       console.error(err);
-      setRideActionError(
-        err instanceof TypeError
-          ? t("ride.action_network_error")
-          : err instanceof Error
-            ? err.message
-            : t("ride.end_error"),
-      );
+      if (!handleRideActionStatusConflict(err)) {
+        setRideActionError(
+          err instanceof TypeError
+            ? t("ride.action_network_error")
+            : err instanceof Error
+              ? err.message
+              : t("ride.end_error"),
+        );
+      }
       setLoadingAction(null);
       return;
     }
@@ -1904,7 +1934,10 @@ export default function DriverRideInteractiveClient({
               )}
 
               {/* Start Ride Action */}
-              {!isRideTerminal && !rideStarted && !isCompleted && (
+              {(ride.status === "confirmed" || ride.status === "matched") &&
+                !rideStarted &&
+                !isCompleted &&
+                !ride.hasOpenIncident && (
                 <button
                   type="button"
                   onClick={handleStartRide}
@@ -2001,6 +2034,26 @@ export default function DriverRideInteractiveClient({
                 }}
               >
                 {rideActionError}
+                {rideActionConflict &&
+                  rideActionError === t("ride.action_status_conflict") && (
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    style={{
+                      display: "block",
+                      marginTop: 10,
+                      padding: "8px 12px",
+                      border: "1px solid currentColor",
+                      borderRadius: 8,
+                      background: "transparent",
+                      color: "inherit",
+                      font: "inherit",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {t("ride.refresh")}
+                  </button>
+                )}
               </div>
             )}
           </div>

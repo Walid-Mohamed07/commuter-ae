@@ -56,15 +56,6 @@ export async function GET(
         403,
       );
     }
-    if (!["confirmed", "active"].includes(trip.status)) {
-      return json(
-        {
-          errorCode: "TRIP_NOT_ELIGIBLE",
-          error: "The pickup code is not available for this trip.",
-        },
-        409,
-      );
-    }
     if (!trip.rideId) {
       return json({ errorCode: "RIDE_NOT_FOUND", error: "Ride not found." }, 404);
     }
@@ -78,6 +69,15 @@ export async function GET(
         {
           errorCode: "RIDE_NOT_ELIGIBLE",
           error: "The pickup code is not available for this ride.",
+        },
+        409,
+      );
+    }
+    if (!["confirmed", "active", "matched"].includes(trip.status)) {
+      return json(
+        {
+          errorCode: "TRIP_NOT_ELIGIBLE",
+          error: "The pickup code is not available for this trip.",
         },
         409,
       );

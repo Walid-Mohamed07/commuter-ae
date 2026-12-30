@@ -492,6 +492,9 @@ export default function UserManagementClient({
                         #{user.userNumber ?? "—"} · {user.phone || "—"} ·{" "}
                         {user.email || "—"}
                       </div>
+                      <div className="mt-0.5 truncate font-mono text-xs text-[var(--color-muted)]">
+                        ID: {user._id}
+                      </div>
                       <div className="mt-1 truncate font-mono text-xs text-[var(--color-muted)]">
                         {user.referralCode || "No referral code"} · Used by{" "}
                         {user.referralUsageCount ?? 0}

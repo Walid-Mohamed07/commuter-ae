@@ -2,10 +2,11 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
 import { connectDB } from "@/lib/db/mongoose";
 import { Driver } from "@/models/Driver";
+import { Wallet } from "@/models/Wallet";
 import { WithdrawalRequest } from "@/models/WithdrawalRequest";
 import { AdminSettings } from "@/models/AdminSettings";
+import mongoose, { Types } from "mongoose";
 import { z } from "zod";
-import type { Types } from "mongoose";
 
 const WithdrawSchema = z.object({
   amountEgp: z.number().positive("Amount must be positive"),
@@ -30,6 +31,7 @@ export async function POST(request: Request) {
     }
 
     await connectDB();
+    const driverId = new Types.ObjectId(session.userId);
 
     const driver = await Driver.findOne({ userId: session.userId });
     if (!driver) {
@@ -40,10 +42,18 @@ export async function POST(request: Request) {
     }
 
     // Check payment method
-    if (!driver.wallet?.paymentMethod?.type) {
+    if (!driver.paymentMethod?.type) {
       return NextResponse.json(
         { error: "Please set up your payment method first" },
         { status: 400 }
+      );
+    }
+
+    const wallet = await Wallet.findOne({ userId: session.userId });
+    if (!wallet) {
+      return NextResponse.json(
+        { error: "Wallet not found" },
+        { status: 404 }
       );
     }
 
@@ -51,9 +61,25 @@ export async function POST(request: Request) {
     const reserveAmount = settings?.walletReserveAmount ?? 200;
     const maxWithdrawalLimit = settings?.defaultWithdrawalLimit ?? null;
     const expressWithdrawalFee = settings?.expressWithdrawalFee ?? 100;
+    const payoutDaysOfWeek = settings?.payoutDaysOfWeek ?? [1]; // Default: Monday
 
-    const wallet = driver.wallet;
     const { amountEgp, isExpress } = parsed.data;
+
+    // Check if today is a payout day (0=Sunday, 1=Monday, ..., 6=Saturday)
+    const today = new Date().getDay();
+    const isPayoutDay = payoutDaysOfWeek.includes(today);
+
+    if (!isPayoutDay && !isExpress) {
+      const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+      const allowedDays = payoutDaysOfWeek.map((d: number) => dayNames[d]).join(", ");
+      return NextResponse.json(
+        {
+          error: `Regular withdrawals are only allowed on: ${allowedDays}. Use express withdrawal for immediate processing (${expressWithdrawalFee} EGP fee).`,
+        },
+        { status: 400 }
+      );
+    }
+
     const fee = isExpress ? expressWithdrawalFee : 0;
     const netAmount = amountEgp - fee;
 
@@ -64,21 +90,11 @@ export async function POST(request: Request) {
       );
     }
 
-    // Calculate available balance
-    const pendingRequests = await WithdrawalRequest.aggregate([
-      {
-        $match: {
-          driverId: session.userId as unknown as Types.ObjectId,
-          status: { $in: ["pending", "processing"] },
-        },
-      },
-      { $group: { _id: null, total: { $sum: "$amountEgp" } } },
-    ]);
-
-    const pendingWithdrawals = pendingRequests[0]?.total ?? 0;
+    // The wallet hold is the source of truth for pending withdrawal funds.
+    const pendingWithdrawals = wallet.pendingWithdrawalAmount ?? 0;
     const availableBalance = Math.max(
       0,
-      wallet.balance - reserveAmount - pendingWithdrawals
+      wallet.balanceEgp - reserveAmount - pendingWithdrawals
     );
 
     if (amountEgp > availableBalance) {
@@ -101,7 +117,7 @@ export async function POST(request: Request) {
 
     // Rate limiting: max 1 request per day
     const recentRequest = await WithdrawalRequest.findOne({
-      driverId: session.userId as unknown as Types.ObjectId,
+      driverId,
       requestedAt: {
         $gte: new Date(Date.now() - 24 * 60 * 60 * 1000),
       },
@@ -119,38 +135,102 @@ export async function POST(request: Request) {
     let payoutMethod: "mobile_wallet" | "bank" = "mobile_wallet";
 
     if (
-      wallet.paymentMethod.type === "instapay" ||
-      wallet.paymentMethod.type === "wallet"
+      driver.paymentMethod.type === "instapay" ||
+      driver.paymentMethod.type === "wallet"
     ) {
-      payoutDestination = wallet.paymentMethod.details?.phone ?? "";
-      if (wallet.paymentMethod.type === "wallet" && wallet.paymentMethod.details?.provider) {
-        payoutDestination = `${wallet.paymentMethod.details.provider} - ${payoutDestination}`;
+      payoutDestination = driver.paymentMethod.details?.phone ?? "";
+      if (driver.paymentMethod.type === "wallet" && driver.paymentMethod.details?.provider) {
+        payoutDestination = `${driver.paymentMethod.details.provider} - ${payoutDestination}`;
       }
       payoutMethod = "mobile_wallet";
-    } else if (wallet.paymentMethod.type === "bank") {
+    } else if (driver.paymentMethod.type === "bank") {
       payoutMethod = "bank";
-      const details = wallet.paymentMethod.details;
+      const details = driver.paymentMethod.details;
       payoutDestination = `${details?.bankName ?? ""} - ${details?.accountNumber ?? ""}`;
     }
 
-    // Create withdrawal request
-    const withdrawalRequest = await WithdrawalRequest.create({
-      driverId: session.userId,
-      amountEgp,
-      fee,
-      netAmount,
-      isExpress: !!isExpress,
-      status: "pending",
-      paymentMethod: wallet.paymentMethod,
-      payoutMethod,
-      payoutDestination,
-      requestedAt: new Date(),
-    });
+    // Hold the requested amount before adding it to the admin queue. This keeps
+    // concurrent withdrawal requests from spending the same balance.
+    const dbSession = await mongoose.startSession();
+    let result;
+    try {
+      result = await dbSession.withTransaction(async () => {
+        const heldWallet = await Wallet.findOneAndUpdate(
+          {
+            userId: driverId,
+            status: "active",
+            owedEgp: { $in: [0, null] },
+            $expr: {
+              $gte: [
+                {
+                  $subtract: [
+                    { $ifNull: ["$balanceEgp", 0] },
+                    {
+                      $add: [
+                        reserveAmount,
+                        { $ifNull: ["$pendingWithdrawalAmount", 0] },
+                      ],
+                    },
+                  ],
+                },
+                amountEgp,
+              ],
+            },
+          },
+          {
+            $inc: { pendingWithdrawalAmount: amountEgp },
+            $set: { lastTransactionAt: new Date() },
+          },
+          {
+            returnDocument: "after",
+            runValidators: true,
+            session: dbSession,
+          },
+        );
+
+        if (!heldWallet) return null;
+
+        const [withdrawalRequest] = await WithdrawalRequest.create(
+          [
+            {
+              driverId,
+              amountEgp,
+              fee,
+              netAmount,
+              isExpress: !!isExpress,
+              status: "pending",
+              paymentMethod: driver.paymentMethod,
+              payoutMethod,
+              payoutDestination,
+              requestedAt: new Date(),
+            },
+          ],
+          { session: dbSession },
+        );
+
+        return {
+          requestId: String(withdrawalRequest._id),
+          balanceEgp: heldWallet.balanceEgp,
+          pendingWithdrawalAmount: heldWallet.pendingWithdrawalAmount,
+        };
+      });
+    } finally {
+      await dbSession.endSession();
+    }
+
+    if (!result) {
+      return NextResponse.json(
+        { error: "Insufficient available balance." },
+        { status: 400 },
+      );
+    }
 
     return NextResponse.json({
       success: true,
-      requestId: String(withdrawalRequest._id),
+      requestId: result.requestId,
       netAmount,
+      balanceEgp: result.balanceEgp,
+      pendingWithdrawalAmount: result.pendingWithdrawalAmount,
     });
   } catch (error: unknown) {
     console.error("POST /api/driver/wallet/withdraw error:", error);

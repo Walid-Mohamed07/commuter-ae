@@ -5,8 +5,12 @@ import { connectDB } from "@/lib/db/mongoose";
 import { Driver } from "@/models/Driver";
 import { WithdrawalRequest } from "@/models/WithdrawalRequest";
 import { MIN_WITHDRAWAL_EGP, MAX_WITHDRAWAL_EGP } from "@/lib/config/earnings";
-import { maskDestination } from "@/lib/payments/kashierPayout";
 import { createWithdrawalRequest } from "@/lib/wallet/wallet";
+
+function maskDestination(value: string): string {
+  const normalized = value.replace(/\D/g, "");
+  return normalized ? `****${normalized.slice(-4)}` : "****";
+}
 
 export async function GET() {
   const session = await getSession();
@@ -68,15 +72,27 @@ export async function POST(req: NextRequest) {
   await connectDB();
 
   const driver = await Driver.findOne({ userId: session.userId }).lean<{
-    payoutMethod?: "mobile_wallet" | "bank";
-    payoutMobile?: string;
-    payoutBankName?: string;
-    payoutAccountNumber?: string;
-    payoutAccountHolder?: string;
+    paymentMethod?: {
+      type?: "instapay" | "wallet" | "bank";
+      details?: {
+        phone?: string;
+        bankName?: string;
+        accountNumber?: string;
+        accountHolderName?: string;
+      };
+    };
     verificationStatus: string;
   }>();
 
-  if (!driver?.payoutMethod) {
+  if (!driver) {
+    return NextResponse.json(
+      { error: "Driver profile not found." },
+      { status: 404 },
+    );
+  }
+
+  const paymentMethod = driver.paymentMethod;
+  if (!paymentMethod?.type) {
     return NextResponse.json(
       { error: "Add a payout method before withdrawing." },
       { status: 400 },
@@ -90,8 +106,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  if (driver.payoutMethod === "mobile_wallet") {
-    const mobile = driver.payoutMobile?.replace(/\D/g, "") ?? "";
+  if (paymentMethod.type !== "bank") {
+    const mobile = paymentMethod.details?.phone?.replace(/\D/g, "") ?? "";
     if (!/^01\d{9}$/.test(mobile)) {
       return NextResponse.json(
         { error: "Invalid mobile wallet number. Use 01xxxxxxxxx." },
@@ -100,9 +116,9 @@ export async function POST(req: NextRequest) {
     }
   } else {
     if (
-      !driver.payoutBankName?.trim() ||
-      !driver.payoutAccountNumber?.trim() ||
-      !driver.payoutAccountHolder?.trim()
+      !paymentMethod.details?.bankName?.trim() ||
+      !paymentMethod.details?.accountNumber?.trim() ||
+      !paymentMethod.details?.accountHolderName?.trim()
     ) {
       return NextResponse.json(
         { error: "Complete your bank account details before withdrawing." },
@@ -111,26 +127,19 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const recipient =
-    driver.payoutMethod === "mobile_wallet"
-      ? {
-          method: "mobile_wallet" as const,
-          mobile: driver.payoutMobile,
-        }
-      : {
-          method: "bank" as const,
-          bankName: driver.payoutBankName,
-          accountNumber: driver.payoutAccountNumber,
-          accountHolder: driver.payoutAccountHolder,
-        };
-
-  const destination = maskDestination(recipient);
+  const payoutMethod = paymentMethod.type === "bank" ? "bank" : "mobile_wallet";
+  const payoutDetails = paymentMethod.details;
+  const destination = maskDestination(
+    paymentMethod.type === "bank"
+      ? payoutDetails?.accountNumber ?? ""
+      : payoutDetails?.phone ?? "",
+  );
 
   try {
     const { request, wallet } = await createWithdrawalRequest(
       session.userId,
       amount,
-      driver.payoutMethod,
+      payoutMethod,
       destination,
     );
 

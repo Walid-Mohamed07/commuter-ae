@@ -53,24 +53,6 @@ const DriverSchema = new Schema(
 
     documents: { type: DriverDocumentsSchema, default: () => ({}) },
 
-    // ── Payout details for Kashier withdrawals ──
-    payoutMethod: {
-      type: String,
-      enum: ["mobile_wallet", "bank"],
-    },
-    payoutMobile: { type: String, trim: true }, // 01xxxxxxxxx for Vodafone Cash etc.
-    payoutBankName: { type: String, trim: true },
-    payoutAccountNumber: { type: String, trim: true },
-    payoutAccountHolder: { type: String, trim: true },
-
-    // ── Driver Wallet ──
-    wallet: {
-      balance: { type: Number, default: 0, min: 0 },
-      totalEarnings: { type: Number, default: 0, min: 0 },
-      totalWithdrawn: { type: Number, default: 0, min: 0 },
-      lastWithdrawalAt: { type: Date, default: null },
-    },
-
     // ── Payment method for receiving payouts ──
     paymentMethod: {
       type: {

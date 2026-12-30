@@ -9,11 +9,8 @@ import { WalletTransaction } from "@/models/WalletTransaction";
 import { verifyAndSettleTopup } from "@/lib/payments/kashier";
 import { reconcileKashierRefund } from "@/lib/payments/kashierRefundReconciliation";
 import {
-  completeWithdrawal,
-  refundWithdrawal,
   releaseReservation,
 } from "@/lib/wallet/wallet";
-import { queryKashierPayoutStatus } from "@/lib/payments/kashierPayout";
 import { createNotification } from "@/lib/notifications/createNotification";
 import {
   notifyAdminsOfPaidTrip,
@@ -325,39 +322,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ received: true });
     }
 
-    // 2) Driver withdrawal
-    const withdrawal = await WalletTransaction.findOne({
-      _id: orderId,
-      type: "withdrawal",
-    });
-    if (withdrawal) {
-      if (receivedAmount !== withdrawal.amountEgp) {
-        return NextResponse.json(
-          { error: "Invalid payment details" },
-          { status: 400 },
-        );
-      }
-      const claimed = await WalletTransaction.findOneAndUpdate(
-        { _id: withdrawal._id, kashierTransactionIds: { $ne: transactionId } },
-        { $addToSet: { kashierTransactionIds: transactionId } },
-      );
-      if (!claimed) {
-        return NextResponse.json(
-          { error: "Transaction already processed" },
-          { status: 400 },
-        );
-      }
-      const payoutId = withdrawal.kashierPayoutId;
-      if (payoutId) {
-        const outcome = await queryKashierPayoutStatus(payoutId);
-        if (outcome === "completed")
-          await completeWithdrawal(orderId, payoutId);
-        else if (outcome === "failed") await refundWithdrawal(orderId);
-      }
-      return NextResponse.json({ received: true });
-    }
-
-    // 3) Mixed-payment Payment doc
+    // 2) Mixed-payment Payment doc
     const payment = await Payment.findById(orderId);
     if (payment) {
       if (receivedAmount !== payment.gatewayAmountEgp) {
