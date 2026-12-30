@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
+import type { Types } from "mongoose";
 import { prisma, type TxClient } from "@/lib/db/prisma";
 import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 import { toMinor } from "@/lib/db/money";
@@ -18,6 +19,7 @@ import { creditReferralBonusIfEligible } from "@/lib/referral";
 import { normalizeSharedRidePassengers } from "@/lib/services/sharedRideManifest";
 import { notifyAdminsOfCompletedPaidTrip } from "@/lib/notifications/adminActivity";
 import { notifyPassengersOfNoShowTrips } from "@/lib/notifications/noShowTrip";
+import { settleTripEarning } from "@/lib/services/tripEarnings";
 import { createNotification } from "@/lib/notifications/createNotification";
 import {
   RIDE_ACTION_ALLOWED_STATUSES,
