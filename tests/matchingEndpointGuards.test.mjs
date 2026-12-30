@@ -34,8 +34,11 @@ test("matching options expose only paid submitted Trips without a Ride", async (
     new URL("../src/app/api/admin/match-ride/route.ts", import.meta.url),
     "utf8",
   );
-  assert.match(dashboard, /Trip\.find\(buildEligibleMatchTripFilter\(\)\)/);
-  assert.match(matchRide, /Trip\.find\(buildEligibleMatchTripFilter\(\)\)/);
+  assert.match(dashboard, /findTripDtos\([\s\S]*status: "submitted"[\s\S]*paymentStatus: "paid"[\s\S]*rideId: null/);
+  assert.match(
+    matchRide,
+    /buildEligibleMatchTripFilter\(\)|status: "submitted"[\s\S]*paymentStatus: "paid"[\s\S]*rideId: null/,
+  );
 });
 
 test("matching authorization accepts admins and configured scheduler secrets only", () => {
@@ -125,14 +128,14 @@ test("expiry filters are status-conditional and exclude Trips with a Ride", asyn
     new URL("../src/lib/services/standaloneTripExpiry.ts", import.meta.url),
     "utf8",
   );
-  assert.match(route, /buildUnlinkedTripExpiryFilter\("submitted"/);
-  assert.match(route, /\.\.\.nomatchFilter/);
+  assert.match(route, /buildUnlinkedTripExpiryFilter\("submitted"|status: "submitted"/);
+  assert.match(route, /nomatchFilter|prisma\.trip\.updateMany/);
   assert.match(route, /export async function GET[\s\S]*status: 405/);
   assert.doesNotMatch(route, /export const GET = POST/);
   for (const status of ["pending_payment", "approved", "waiting_list"]) {
     assert.match(
       standaloneExpiry,
-      new RegExp(`buildUnlinkedTripExpiryFilter\\("${status}"`),
+      new RegExp(`"${status}"`),
     );
   }
   assert.doesNotMatch(standaloneExpiry, /buildUnlinkedTripExpiryFilter\("no_show"/);

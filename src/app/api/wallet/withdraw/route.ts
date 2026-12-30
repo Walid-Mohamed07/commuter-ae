@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { validateMutationRequest } from "@/lib/security/request";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { Driver } from "@/models/Driver";
-import { WithdrawalRequest } from "@/models/WithdrawalRequest";
+import { prisma } from "@/lib/db/prisma";
+import { fromMinor } from "@/lib/db/money";
 import { MIN_WITHDRAWAL_EGP, MAX_WITHDRAWAL_EGP } from "@/lib/config/earnings";
 import { createWithdrawalRequest } from "@/lib/wallet/wallet";
 
@@ -18,22 +17,24 @@ export async function GET() {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  await connectDB();
-  const requests = await WithdrawalRequest.find({ driverId: session.userId })
-    .sort({ createdAt: -1 })
-    .limit(20)
-    .lean();
+  const requests = await prisma.withdrawalRequest.findMany({
+    where: { driverId: session.userId },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+  });
 
   return NextResponse.json({
-    requests: requests.map((r: any) => ({
-      id: String(r._id),
-      amountEgp: r.amountEgp,
+    requests: requests.map((r) => ({
+      id: r.id,
+      amountEgp: fromMinor(r.amountMinor),
       status: r.status,
       payoutMethod: r.payoutMethod,
       payoutDestination: r.payoutDestination,
       rejectionReason: r.rejectionReason ?? null,
-      requestedAt: r.requestedAt ? new Date(r.requestedAt).toISOString() : String(r.createdAt),
-      resolvedAt: r.resolvedAt ? new Date(r.resolvedAt).toISOString() : null,
+      requestedAt: r.requestedAt
+        ? r.requestedAt.toISOString()
+        : r.createdAt.toISOString(),
+      resolvedAt: r.resolvedAt ? r.resolvedAt.toISOString() : null,
     })),
   });
 }
@@ -69,20 +70,17 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  await connectDB();
-
-  const driver = await Driver.findOne({ userId: session.userId }).lean<{
-    paymentMethod?: {
-      type?: "instapay" | "wallet" | "bank";
-      details?: {
-        phone?: string;
-        bankName?: string;
-        accountNumber?: string;
-        accountHolderName?: string;
-      };
-    };
-    verificationStatus: string;
-  }>();
+  const driver = await prisma.driver.findUnique({
+    where: { userId: session.userId },
+    select: {
+      payoutMethod: true,
+      payoutMobile: true,
+      payoutBankName: true,
+      payoutAccountNumber: true,
+      payoutAccountHolder: true,
+      verificationStatus: true,
+    },
+  });
 
   if (!driver) {
     return NextResponse.json(
@@ -127,13 +125,20 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const payoutMethod = paymentMethod.type === "bank" ? "bank" : "mobile_wallet";
-  const payoutDetails = paymentMethod.details;
-  const destination = maskDestination(
-    paymentMethod.type === "bank"
-      ? payoutDetails?.accountNumber ?? ""
-      : payoutDetails?.phone ?? "",
-  );
+  const recipient =
+    driver.payoutMethod === "mobile_wallet"
+      ? {
+          method: "mobile_wallet" as const,
+          mobile: driver.payoutMobile ?? undefined,
+        }
+      : {
+          method: "bank" as const,
+          bankName: driver.payoutBankName ?? undefined,
+          accountNumber: driver.payoutAccountNumber ?? undefined,
+          accountHolder: driver.payoutAccountHolder ?? undefined,
+        };
+
+  const destination = maskDestination(recipient);
 
   try {
     const { request, wallet } = await createWithdrawalRequest(
@@ -145,14 +150,20 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       status: "pending",
-      requestId: String(request._id),
+      requestId: request.id,
       pendingWithdrawalAmount: wallet.pendingWithdrawalAmount,
       balanceEgp: wallet.balanceEgp,
-      message: "Withdrawal request submitted successfully and is awaiting admin approval.",
+      message:
+        "Withdrawal request submitted successfully and is awaiting admin approval.",
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { error: err.message || "Failed to submit withdrawal request." },
+      {
+        error:
+          err instanceof Error
+            ? err.message
+            : "Failed to submit withdrawal request.",
+      },
       { status: 400 },
     );
   }

@@ -34,6 +34,18 @@ test('rejects mismatched external origins', () => {
         contentType: 'application/json',
     });
 
+    test('allows any of the two configured APP_URL origins', () => {
+        process.env.APP_URL = 'https://example.com,https://second.example';
+        const req = makeRequest('https://second.example/api/auth/otp/request', {
+            origin: 'https://second.example',
+            host: 'second.example',
+            contentType: 'application/json',
+        });
+
+        const response = validateMutationRequest(req, { requireJson: true });
+        assert.equal(response, null);
+    });
+
     const response = validateMutationRequest(req, { requireJson: true });
 
     assert.ok(response);
@@ -77,4 +89,30 @@ test('rejects a non-localhost request with no Origin header', () => {
 
     assert.ok(response);
     assert.equal(response.status, 403);
+});
+
+test('allows login origins for both configured production domains', () => {
+    process.env.APP_URL = 'https://commuter-ae.com,https://www.commuter-ae.com';
+
+    for (const origin of ['https://commuter-ae.com', 'https://www.commuter-ae.com']) {
+        const req = makeRequest(`${origin}/api/auth/login`, {
+            origin,
+            contentType: 'application/json',
+        });
+
+        assert.equal(validateMutationRequest(req), null);
+    }
+});
+
+test('parses APP_URL values copied with env assignment and quotes', () => {
+    process.env.APP_URL = '"APP_URL=https://commuter-ae.com,https://www.commuter-ae.com"';
+
+    for (const origin of ['https://commuter-ae.com', 'https://www.commuter-ae.com']) {
+        const req = makeRequest(`${origin}/api/auth/login`, {
+            origin,
+            contentType: 'application/json',
+        });
+
+        assert.equal(validateMutationRequest(req), null);
+    }
 });

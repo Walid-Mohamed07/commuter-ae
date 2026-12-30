@@ -1,6 +1,10 @@
 @import url("https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800;900&family=Cairo:wght@400;500;600;700;800;900&display=swap");
 @import "leaflet/dist/leaflet.css";
 @import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
 
 .support-center-grid {
   display: grid;
@@ -15,6 +19,121 @@
   border-radius: 14px;
   background: var(--color-panel);
   color: var(--color-primary);
+}
+.support-center-start {
+  display: grid;
+  gap: 10px;
+  padding: 18px;
+}
+.support-center-start h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.support-center-start > p {
+  margin: -5px 0 2px;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+.support-center-user-search {
+  display: flex;
+  gap: 8px;
+}
+.support-center-user-search input,
+.support-center-start-form select,
+.support-center-start-form textarea {
+  min-width: 0;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  background: var(--color-panel);
+  color: var(--color-primary);
+  font: inherit;
+  font-size: 14px;
+}
+.support-center-user-search input:focus,
+.support-center-start-form select:focus,
+.support-center-start-form textarea:focus {
+  outline: 3px solid rgba(0, 194, 168, 0.25);
+  border-color: var(--color-secondary);
+}
+.support-center-user-search button,
+.support-center-start-form button {
+  display: inline-flex;
+  min-height: 42px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 9px 13px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--color-primary);
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.support-center-user-search button:disabled,
+.support-center-start-form button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.support-center-user-results {
+  display: grid;
+  gap: 6px;
+}
+.support-center-user-result {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  background: var(--color-panel);
+  color: var(--color-primary);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.support-center-user-result.is-selected {
+  border-color: var(--color-secondary);
+  background: var(--color-secondary-tint);
+}
+.support-center-user-result span {
+  color: var(--color-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.support-center-start-form {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border);
+}
+.support-center-start-form p {
+  margin: 0 0 3px;
+  font-size: 14px;
+}
+.support-center-start-form label {
+  font-size: 13px;
+  font-weight: 700;
+}
+.support-center-start-form textarea {
+  min-height: 84px;
+  resize: vertical;
+}
+.support-center-start-form button {
+  justify-self: end;
+}
+.support-center-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  clip-path: inset(50%);
 }
 .support-center-filters {
   display: flex;
@@ -1528,6 +1647,38 @@
   --app-header-height: 60px;
   --app-header-h: calc(var(--app-header-height) + 1px);
   --app-header-offset: calc(var(--app-header-height) + 1px + var(--space-16));
+  --background: var(--color-surface);
+  --foreground: var(--color-text);
+  --card: var(--color-panel);
+  --card-foreground: var(--color-text);
+  --popover: var(--color-panel);
+  --popover-foreground: var(--color-text);
+  --primary: var(--color-primary);
+  --primary-foreground: var(--color-on-primary);
+  --secondary: var(--color-secondary-lt);
+  --secondary-foreground: var(--color-primary);
+  --muted: #f1f5f9;
+  --muted-foreground: var(--color-text-muted);
+  --accent: var(--color-secondary);
+  --accent-foreground: var(--color-primary);
+  --destructive: var(--color-danger);
+  --border: var(--color-border);
+  --input: var(--color-border);
+  --ring: var(--color-secondary);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --radius: 0.625rem;
+  --sidebar: #f8fcfc;
+  --sidebar-foreground: var(--color-text);
+  --sidebar-primary: #087d70;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: var(--color-secondary-lt);
+  --sidebar-accent-foreground: #087d70;
+  --sidebar-border: var(--color-border);
+  --sidebar-ring: var(--color-secondary);
 }
 
 .my-trips-booking-action {
@@ -2974,6 +3125,111 @@ html[dir="rtl"] .review-submit-btn,
   flex-wrap: wrap;
 }
 
+.admin-account-menu {
+  position: relative;
+}
+
+.admin-account-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 3px 8px 3px 4px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-panel);
+  color: var(--color-primary);
+  cursor: pointer;
+  list-style: none;
+}
+
+.admin-account-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.admin-account-avatar {
+  display: inline-flex;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.admin-account-avatar-fallback {
+  align-items: center;
+  justify-content: center;
+  background: var(--color-secondary-tint);
+  color: var(--color-primary);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.admin-account-name {
+  max-width: 150px;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-account-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 80;
+  display: grid;
+  gap: 8px;
+  width: 230px;
+  padding: 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-panel);
+  box-shadow: 0 12px 32px var(--color-shadow-strong);
+}
+
+.admin-account-details {
+  display: grid;
+  gap: 3px;
+  padding: 8px;
+  overflow: hidden;
+  color: var(--color-primary);
+}
+
+.admin-account-details strong,
+.admin-account-details span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-account-details span {
+  color: var(--color-muted, var(--color-text-muted));
+  font-size: 12px;
+}
+
+.admin-account-profile-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--color-primary);
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.admin-account-profile-link:hover {
+  background: var(--color-secondary-tint);
+}
+
+.admin-account-dropdown .admin-logout-button {
+  width: 100%;
+  justify-content: flex-start;
+}
+
 @media (max-width: 900px) {
   .admin-shell-frame,
   .admin-shell-frame.admin-shell-collapsed {
@@ -3049,6 +3305,10 @@ html[dir="rtl"] .review-submit-btn,
 }
 
 @media (max-width: 640px) {
+  .admin-account-name {
+    display: none;
+  }
+
   .admin-topbar {
     align-items: center;
     gap: 8px;
@@ -3307,5 +3567,88 @@ html[dir="rtl"] .review-submit-btn,
   .admin-users-card .admin-card-content > .grid > div > div > .grid > div:nth-child(2) > div > button {
     width: 100%;
     justify-content: center;
+  }
+}
+
+@theme inline {
+  --font-heading: var(--font-en);
+  --font-sans: var(--font-en);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-foreground: var(--foreground);
+  --color-background: var(--background);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+.dark {
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: oklch(0.922 0 0);
+  --primary-foreground: oklch(0.205 0 0);
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.556 0 0);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --sidebar: oklch(0.205 0 0);
+  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar-primary: oklch(0.488 0.243 264.376);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.269 0 0);
+  --sidebar-accent-foreground: oklch(0.985 0 0);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.556 0 0);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
   }
 }

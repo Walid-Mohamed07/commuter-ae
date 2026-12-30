@@ -1,24 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
+import type { CurrencyCode, Gender, Prisma, RideType } from "@prisma/client";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
+import { prisma, withTx, type TxClient } from "@/lib/db/prisma";
+import { newEntityId, nextPublicNumber } from "@/lib/db/ids";
+import { toMinor, toOptionalMinor } from "@/lib/db/money";
+import { acquireTripSpacingLock } from "@/lib/db/spatial";
+import { isTransientTxConflict } from "@/lib/repositories/booking.repo";
 import {
   isMultiDayRequestsEnabled,
   shouldCreateRequestGroup,
 } from "@/lib/config/featureFlags";
 import { logMultiDayEvent } from "@/lib/logging/multiday";
-import { AdminSettings } from "@/models/AdminSettings";
-import { Request } from "@/models/Request";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
-import { nextSequence } from "@/models/Counter";
-import { Station } from "@/models/Station";
 import { getMapSettings } from "@/lib/maps/settings";
 import {
   VEHICLES,
   computePrivateTripPriceEgp,
   computeTripPriceEgp,
-  getVehiclePassengerCapacity,
   priceForSelectedDate,
 } from "@/lib/config/vehicles";
 import {
@@ -28,6 +26,8 @@ import {
 import { getCurrencyConfig } from "@/lib/config/regions";
 import { resolveActiveRegion } from "@/lib/regions/resolveActiveRegion";
 import { bookingWindow } from "@/lib/time/bookingDates";
+import { fetchDirections } from "@/app/api/directions/route";
+import { getVerifiedRoute } from "@/lib/pricing/verifiedRoute";
 import {
   ARRIVAL_SLOT_END_MIN,
   ARRIVAL_SLOT_START_MIN,
@@ -52,6 +52,7 @@ import {
   createNotifications,
 } from "@/lib/notifications/createNotification";
 import {
+  buildWaitingListCreatedTripBatchAdminNotifications,
   getSharedRideWaitingListEnabled,
   shouldCreateWaitingListRequest,
 } from "@/lib/admin/waitingList";
@@ -71,32 +72,24 @@ import {
 import {
   createRequestGroupWith,
   RequestGroupPromoError,
-  saveRequestGroup,
 } from "@/lib/requestGroupCreation";
-import mongoose, { Types, type ClientSession } from "mongoose";
-import type { Document } from "mongodb";
 import {
   applyPromoCodeToTrip,
   computePromoDiscountedPrice,
   normalizePromoCode,
 } from "@/lib/promoCode";
-import {
-  isTransientBookingConflict,
-  spacingLockUpsertFields,
-} from "@/lib/phase8bGuards";
-import { ensureTripSpacingLockTtlIndex } from "@/lib/tripSpacingLockIndex";
+import { expireStaleForUser } from "@/lib/services/requests";
 import {
   notifyAdminsOfWaitingListRequest,
   notifyAdminsOfWaitingListTripBatch,
 } from "@/lib/notifications/adminActivity";
-import { buildWaitingListCreatedTripBatchAdminNotifications } from "@/lib/admin/waitingList";
 
 function stationPayload(
   station: Pick<GeoStation, "id" | "lat" | "lng" | "name" | "regionCode">,
 ) {
   return {
     id: station.id,
-    regionCode: station.regionCode,
+    regionCode: station.regionCode ?? undefined,
     lat: station.lat,
     lng: station.lng,
     name: station.name,
@@ -106,25 +99,43 @@ function stationPayload(
 const PAYMENT_STATUSES = new Set<PaymentStatus>([
   "pending",
   "paid",
+  "partially_refunded",
   "failed",
   "refunded",
   "expired",
 ]);
 
-interface TripSpacingLockDocument extends Document {
-  _id: string;
-  createdAt?: Date;
-  revision?: number;
-  updatedAt?: Date;
+interface BuiltTripRecord {
+  id: string;
+  tripNumber: number;
+  date: string;
+  priceEgp: number;
+  status: string;
+  paymentStatus: string;
+  data: Prisma.TripUncheckedCreateInput;
+  passengers: Array<{
+    idx: number;
+    sameAsMain: boolean;
+    pickup: Prisma.InputJsonValue | Prisma.NullableJsonNullValueInput;
+    dropoff: Prisma.InputJsonValue | Prisma.NullableJsonNullValueInput;
+  }>;
+  stops: Array<{
+    idx: number;
+    pointAddress: string;
+    pointLat: number;
+    pointLng: number;
+    alighting: number;
+    boarding: number;
+    waitingMinutes: number;
+  }>;
 }
 
-function isDuplicateKeyError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    error.code === 11000
-  );
+interface BuiltRequestRecord {
+  id: string;
+  amountEgp: number;
+  status: string;
+  paymentStatus: string;
+  data: Prisma.RequestUncheckedCreateInput;
 }
 
 export async function GET(req: NextRequest) {
@@ -172,12 +183,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   const userId = session.userId;
+  await expireStaleForUser(userId);
   let requestGroupEnabledForRequest = false;
   let requestGroupIdForLog: string | null = null;
   let requestGroupDateCount = 0;
   let requestGroupTripCount = 0;
 
   let body: {
+    cityCode?: string;
     date?: string;
     dates?: string[];
     trips: TripInput[];
@@ -188,6 +201,9 @@ export async function POST(req: NextRequest) {
     body = await req.json();
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+  if (body.cityCode !== undefined && typeof body.cityCode !== "string") {
+    return NextResponse.json({ error: "Invalid City/State." }, { status: 400 });
   }
 
   const { trips } = body;
@@ -200,37 +216,11 @@ export async function POST(req: NextRequest) {
   const note =
     typeof body.note === "string" ? body.note.trim().slice(0, 1000) : "";
 
-  // Basic input validation
   if (!Array.isArray(rawDates) || rawDates.length === 0) {
     return NextResponse.json({ error: "Invalid date" }, { status: 400 });
   }
   if (rawDates.some((date) => typeof date !== "string")) {
     return NextResponse.json({ error: "Invalid date" }, { status: 400 });
-  }
-  const dateValidationError = getTripBatchDateValidationError(
-    rawDates as string[],
-    bookingWindow(),
-  );
-  if (dateValidationError?.code === "TOO_MANY_DATES") {
-    return NextResponse.json(
-      {
-        errorCode: dateValidationError.code,
-        error: dateValidationError.code,
-      },
-      { status: 400 },
-    );
-  }
-  if (dateValidationError?.code === "DUPLICATE_DATES") {
-    return NextResponse.json(
-      { errorCode: "DUPLICATE_DATES", error: "DUPLICATE_DATES" },
-      { status: 400 },
-    );
-  }
-  if (dateValidationError?.code === "INVALID_DATE") {
-    return NextResponse.json(
-      { error: `Invalid or out-of-window date: ${dateValidationError.date}` },
-      { status: 400 },
-    );
   }
   const dates = [...(rawDates as string[])].sort();
   if (!Array.isArray(trips) || trips.length === 0) {
@@ -261,37 +251,62 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  await connectDB();
-
-  const activeRegion = await resolveActiveRegion({ userId });
-  const userRegion = activeRegion.code;
-  const mapSettings = await getMapSettings(userRegion);
-  const vehiclesMap = await getVehicles(userRegion);
-  const zoneFeatures =
-    mapSettings.stationAssignmentMode === "zones" || mapSettings.showZones
-      ? await loadServiceZones(userRegion)
-      : [];
-  if (
-    (mapSettings.showZones || mapSettings.stationAssignmentMode === "zones") &&
-    !zoneFeatures.length
-  ) {
+  const activeRegion = await resolveActiveRegion({
+    userId,
+    requestedCity: body.cityCode,
+  });
+  const allowedBookingDates = bookingWindow(
+    new Date(),
+    activeRegion.config.timezone,
+  );
+  const dateValidationError = getTripBatchDateValidationError(
+    rawDates as string[],
+    allowedBookingDates,
+  );
+  if (dateValidationError?.code === "TOO_MANY_DATES") {
     return NextResponse.json(
-      { error: "Service zones are not configured for this region." },
+      {
+        errorCode: dateValidationError.code,
+        error: dateValidationError.code,
+      },
+      { status: 400 },
+    );
+  }
+  if (dateValidationError?.code === "DUPLICATE_DATES") {
+    return NextResponse.json(
+      { errorCode: "DUPLICATE_DATES", error: "DUPLICATE_DATES" },
+      { status: 400 },
+    );
+  }
+  if (dateValidationError?.code === "INVALID_DATE") {
+    return NextResponse.json(
+      { error: `Invalid or out-of-window date: ${dateValidationError.date}` },
+      { status: 400 },
+    );
+  }
+  const userRegion = activeRegion.code;
+  const mapSettings = await getMapSettings(userRegion, activeRegion.cityCode);
+  const vehiclesMap = await getVehicles(userRegion, activeRegion.cityCode);
+  const zoneFeatures = await loadServiceZones(
+    userRegion,
+    activeRegion.cityCode,
+  );
+  if (!zoneFeatures.length) {
+    return NextResponse.json(
+      { error: "Service zones are not configured for this City/State." },
       { status: 503 },
     );
   }
-  if (mapSettings.showZones) {
-    for (const trip of trips) {
-      for (const point of [trip.pickup, trip.dropoff]) {
-        if (point && !isPointInAnyZone([point.lng, point.lat], zoneFeatures)) {
-          return NextResponse.json(
-            {
-              error:
-                "Pickup and dropoff must be inside this region’s service zones.",
-            },
-            { status: 400 },
-          );
-        }
+  for (const trip of trips) {
+    for (const point of [trip.pickup, trip.dropoff]) {
+      if (!point || !isPointInAnyZone([point.lng, point.lat], zoneFeatures)) {
+        return NextResponse.json(
+          {
+            error:
+              "Pickup and dropoff must be inside the selected City/State’s service area.",
+          },
+          { status: 400 },
+        );
       }
     }
   }
@@ -317,13 +332,16 @@ export async function POST(req: NextRequest) {
       .filter((vehicle) => vehicle.active !== false)
       .map((vehicle) => vehicle.key),
   );
-  const stationDocs = await Station.find({
-    regionCode: userRegion,
-    active: true,
-  }).lean();
+  const stationDocs = await prisma.station.findMany({
+    where: {
+      regionCode: userRegion,
+      cityCode: activeRegion.cityCode,
+      active: true,
+    },
+  });
   const canonicalStations: GeoStation[] = stationDocs.map((station) => ({
     id: station.objectId,
-    regionCode: station.regionCode,
+    regionCode: station.regionCode ?? undefined,
     name: station.name || station.direction || "",
     direction: station.direction,
     stationType: station.stationType ?? "",
@@ -338,7 +356,7 @@ export async function POST(req: NextRequest) {
     pickup: { address: string; lat: number; lng: number };
     dropoff: { address: string; lat: number; lng: number };
     vehicleType: string;
-    rideType: string;
+    rideType: RideType;
     arrivalTime: string;
     pickupTime: string;
     distanceKm: number;
@@ -346,7 +364,7 @@ export async function POST(req: NextRequest) {
     routeCoordinates?: [number, number][];
     priceEgp: number;
     extraPassengers: number;
-    preferedGender: "male" | "female" | null;
+    preferedGender: Gender | null;
     numberOfPassengers: number;
     stops: StopInput[];
     passengers: {
@@ -362,13 +380,14 @@ export async function POST(req: NextRequest) {
     walkingMinFromStation?: number;
   }
 
-  const currentUser = await User.findById(userId)
-    .select("gender")
-    .lean<{ gender?: "male" | "female" | null } | null>();
+  const currentUser = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { gender: true },
+  });
   if (!currentUser) {
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }
-  const currentUserGender =
+  const currentUserGender: Gender | null =
     currentUser.gender === "male" || currentUser.gender === "female"
       ? currentUser.gender
       : null;
@@ -392,7 +411,6 @@ export async function POST(req: NextRequest) {
     }
     const preferedGender = t.sameGenderPreference ? currentUserGender : null;
 
-    // Validate required fields
     if (!t.pickup?.address || !t.dropoff?.address) {
       return NextResponse.json(
         { error: "Missing pickup/dropoff" },
@@ -407,18 +425,26 @@ export async function POST(req: NextRequest) {
     }
     const vKey = t.vehicleType;
     const vehicle = vehiclesMap[vKey];
-    const tripRideType = vehicle.ride;
-    const vehicleCapacity = getVehiclePassengerCapacity(vKey);
+    const tripRideType: RideType =
+      vehicle.ride === "shared" ? "shared" : "private";
+    const vehicleCapacity = vehicle.capacity;
+    if (!Number.isInteger(vehicleCapacity) || vehicleCapacity < 1) {
+      return NextResponse.json(
+        { error: "Vehicle capacity is not configured for this region." },
+        { status: 503 },
+      );
+    }
     const requestedPassengerCount = Number(t.numberOfPassengers ?? 1);
     const numberOfPassengers = getTripPassengerCount(
       vKey,
       requestedPassengerCount,
       Number(t.extraPassengers ?? 0),
+      tripRideType,
     );
     if (
       !Number.isInteger(requestedPassengerCount) ||
       requestedPassengerCount < 1 ||
-      !isVehiclePassengerCountAllowed(vKey, numberOfPassengers)
+      !isVehiclePassengerCountAllowed(vKey, numberOfPassengers, vehicleCapacity)
     ) {
       return NextResponse.json(
         {
@@ -428,7 +454,6 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
-    let routeCoordinates: [number, number][] | undefined;
     if (t.routeCoordinates != null) {
       if (
         !Array.isArray(t.routeCoordinates) ||
@@ -450,7 +475,6 @@ export async function POST(req: NextRequest) {
           { status: 400 },
         );
       }
-      routeCoordinates = t.routeCoordinates;
     }
 
     if (tripRideType === "private") {
@@ -543,10 +567,6 @@ export async function POST(req: NextRequest) {
           { status: 400 },
         );
       }
-      const routeDistanceKm = submittedLegs.reduce(
-        (sum, leg) => sum + leg.distanceKm,
-        0,
-      );
       if (!Number.isFinite(t.durationMinutes) || t.durationMinutes < 0) {
         return NextResponse.json(
           { error: "Invalid trip durationMinutes" },
@@ -554,12 +574,6 @@ export async function POST(req: NextRequest) {
         );
       }
       const pickupTime = t.pickupTime;
-      if (!pickupTime || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(pickupTime)) {
-        return NextResponse.json(
-          { error: "Invalid pickupTime" },
-          { status: 400 },
-        );
-      }
       const arrivalTime = t.arrivalTime;
       if (!arrivalTime || !/^\d{2}:\d{2}$/.test(arrivalTime)) {
         return NextResponse.json(
@@ -567,25 +581,9 @@ export async function POST(req: NextRequest) {
           { status: 400 },
         );
       }
-      let passengersOnboard = numberOfPassengers;
-      const routeLegs = submittedLegs.map((submittedLeg, index) => {
-        const leg = {
-          distanceKm: submittedLeg.distanceKm,
-          passengers: submittedLeg.passengers ?? passengersOnboard,
-        };
-        const stop = stops[index];
-        if (stop) passengersOnboard += stop.boarding - stop.alighting;
-        return leg;
-      });
       const waitingMinutes = stops.reduce(
         (sum, stop) => sum + stop.waitingMinutes,
         0,
-      );
-      const priceEgp = computePrivateTripPriceEgp(
-        routeLegs,
-        waitingMinutes,
-        vKey,
-        vehiclesMap,
       );
 
       const zoneBasedStations = mapSettings.stationAssignmentMode === "zones";
@@ -630,6 +628,63 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const privateRoutePoints =
+        stops.length > 0
+          ? [
+              selectedPickup ?? t.pickup,
+              ...stops.map((stop) => stop.point!),
+              selectedDropoff ?? t.dropoff,
+            ]
+          : distinctPassengers.length > 0
+            ? [
+                t.pickup,
+                ...distinctPassengers.map((passenger) => passenger.pickup!),
+                ...distinctPassengers.map((passenger) => passenger.dropoff!),
+                t.dropoff,
+              ]
+            : [selectedPickup ?? t.pickup, selectedDropoff ?? t.dropoff];
+      const verifiedPrivateRoute = await getVerifiedRoute(
+        privateRoutePoints,
+        fetchDirections,
+      );
+      if (!verifiedPrivateRoute) {
+        return NextResponse.json(
+          { error: "Could not verify the driving route. Please try again." },
+          { status: 503 },
+        );
+      }
+      if (distinctPassengers.length > 0) {
+        const verifiedBaseRoute = await getVerifiedRoute(
+          [t.pickup, t.dropoff],
+          fetchDirections,
+        );
+        if (
+          !verifiedBaseRoute ||
+          verifiedPrivateRoute.distanceKm > verifiedBaseRoute.distanceKm * 1.25
+        ) {
+          return NextResponse.json(
+            { error: "Passenger detours exceed the allowed route limit." },
+            { status: 400 },
+          );
+        }
+      }
+      let passengersOnboard = numberOfPassengers;
+      const routeLegs = verifiedPrivateRoute.legs.map((verifiedLeg, index) => {
+        const leg = {
+          distanceKm: verifiedLeg.distanceKm,
+          passengers: passengersOnboard,
+        };
+        const stop = stops[index];
+        if (stop) passengersOnboard += stop.boarding - stop.alighting;
+        return leg;
+      });
+      const priceEgp = computePrivateTripPriceEgp(
+        routeLegs,
+        waitingMinutes,
+        vKey,
+        vehiclesMap,
+      );
+
       const nearPickup = zoneBasedStations
         ? selectedPickup
         : findNearestStation(
@@ -654,9 +709,9 @@ export async function POST(req: NextRequest) {
         rideType: tripRideType,
         arrivalTime,
         pickupTime,
-        distanceKm: routeDistanceKm,
+        distanceKm: verifiedPrivateRoute.distanceKm,
         durationMinutes: Math.round(Number(t.durationMinutes)),
-        ...(routeCoordinates && { routeCoordinates }),
+        routeCoordinates: verifiedPrivateRoute.coordinates,
         priceEgp,
         extraPassengers: 0,
         preferedGender,
@@ -731,18 +786,17 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!Number.isFinite(t.distanceKm) || t.distanceKm < 0) {
+    const verifiedSharedRoute = await getVerifiedRoute(
+      [selectedPickup ?? t.pickup, selectedDropoff ?? t.dropoff],
+      fetchDirections,
+    );
+    if (!verifiedSharedRoute) {
       return NextResponse.json(
-        { error: "Invalid trip distanceKm" },
-        { status: 400 },
+        { error: "Could not verify the driving route. Please try again." },
+        { status: 503 },
       );
     }
-    if (!Number.isFinite(t.durationMinutes) || t.durationMinutes < 0) {
-      return NextResponse.json(
-        { error: "Invalid trip durationMinutes" },
-        { status: 400 },
-      );
-    }
+
     const pickupTime = t.pickupTime;
     if (!pickupTime || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(pickupTime)) {
       return NextResponse.json(
@@ -768,7 +822,7 @@ export async function POST(req: NextRequest) {
     }
     const arrivalTime = snapToArrivalSlotMidpoint(t.arrivalTime);
     const priceEgp = computeTripPriceEgp({
-      distanceKm: Number(t.distanceKm),
+      distanceKm: verifiedSharedRoute.distanceKm,
       vehicleType: vKey,
       extraPassengers: Math.max(0, Math.round(Number(t.extraPassengers ?? 0))),
       vehiclesMap,
@@ -793,9 +847,9 @@ export async function POST(req: NextRequest) {
       rideType: tripRideType,
       arrivalTime,
       pickupTime,
-      distanceKm: Number(t.distanceKm),
+      distanceKm: verifiedSharedRoute.distanceKm,
       durationMinutes: Math.round(Number(t.durationMinutes)),
-      ...(routeCoordinates && { routeCoordinates }),
+      routeCoordinates: verifiedSharedRoute.coordinates,
       priceEgp,
       extraPassengers,
       preferedGender,
@@ -821,26 +875,16 @@ export async function POST(req: NextRequest) {
 
   const batchId = randomUUID();
   const tripInstances = dates.map((date) => ({
-    id: new Types.ObjectId(),
+    id: newEntityId(),
     date,
     cycleIndex: 0,
     trip: serverTrips[0],
   }));
-  const batchCandidates = tripInstances.map((instance) => ({
-    id: String(instance.id),
-    date: instance.date,
-    arrivalTime: instance.trip.arrivalTime,
-    basePriceEgp: priceForSelectedDate(
-      instance.trip.priceEgp,
-      instance.date,
-      dates,
-    ),
-    payload: instance,
-  }));
   const hasSharedRide = serverTrips.some((trip) => trip.rideType === "shared");
-  const settings = await AdminSettings.findOne()
-    .select("sharedRideWaitingListEnabled")
-    .lean<{ sharedRideWaitingListEnabled?: boolean } | null>();
+  const settings = await prisma.adminSettings.findFirst({
+    orderBy: { createdAt: "asc" },
+    select: { sharedRideWaitingListEnabled: true },
+  });
   const sharedRideWaitingListEnabled = getSharedRideWaitingListEnabled(
     settings?.sharedRideWaitingListEnabled,
   );
@@ -848,111 +892,105 @@ export async function POST(req: NextRequest) {
     hasSharedRide,
     sharedRideWaitingListEnabled,
   );
+  const batchCandidates = tripInstances.map((instance) => ({
+    id: instance.id,
+    date: instance.date,
+    arrivalTime: instance.trip.arrivalTime,
+    basePriceEgp:
+      instance.trip.rideType === "private"
+        ? 0
+        : priceForSelectedDate(
+            instance.trip.priceEgp,
+            instance.date,
+            dates,
+            allowedBookingDates,
+          ),
+    promoEligible: instance.trip.rideType !== "private",
+    countsTowardPendingLimit:
+      isWaitingListTrip || instance.trip.rideType !== "private",
+    payload: instance,
+  }));
+  const requiresPayment =
+    !isWaitingListTrip &&
+    serverTrips.some((trip) => trip.rideType !== "private");
+  const hasPromoEligibleTrips = batchCandidates.some(
+    (candidate) => candidate.promoEligible !== false,
+  );
+  const currencyCode = getCurrencyConfig(userRegion).code as CurrencyCode;
 
   try {
-    const db = mongoose.connection.db;
-    if (!db) throw new Error("Database connection is unavailable");
-    const spacingLockCollection =
-      db.collection<TripSpacingLockDocument>("trip_spacing_locks");
-    await ensureTripSpacingLockTtlIndex(spacingLockCollection);
-    const lockIds = [
-      ...dates.map((date) => `${userId}:${date}`),
-      `${userId}:pending-cap`,
-    ];
-    for (const lockId of lockIds) {
-      try {
-        const now = new Date();
-        await spacingLockCollection.updateOne(
-          { _id: lockId },
-          { $setOnInsert: spacingLockUpsertFields(now) },
-          { upsert: true },
-        );
-      } catch (error) {
-        if (!isDuplicateKeyError(error)) throw error;
-        const lock = await spacingLockCollection.findOne({ _id: lockId });
-        if (!lock) throw error;
-      }
-    }
-
     const requestGroupEnabled = shouldCreateRequestGroup(
       isMultiDayRequestsEnabled(userId),
       dates.length,
     );
-    const requestId = requestGroupEnabled ? new Types.ObjectId() : null;
+    const requestId = requestGroupEnabled ? newEntityId() : null;
     requestGroupEnabledForRequest = requestGroupEnabled;
-    requestGroupIdForLog = requestId ? String(requestId) : null;
+    requestGroupIdForLog = requestId;
     requestGroupDateCount = dates.length;
     requestGroupTripCount = tripInstances.length;
+
     const batchStore = {
       async withTransaction<TResult>(
-        work: (dbSession: ClientSession) => Promise<TResult>,
+        work: (tx: TxClient) => Promise<TResult>,
       ) {
-        const dbSession = await mongoose.startSession();
-        try {
-          return await dbSession.withTransaction(() => work(dbSession));
-        } finally {
-          await dbSession.endSession();
-        }
+        return withTx(work);
       },
-      async acquireLocks(
-        dbSession: ClientSession,
-        selectedDates: readonly string[],
-      ) {
-        const selectedLockIds = [
-          ...selectedDates.map((date) => `${userId}:${date}`),
-          `${userId}:pending-cap`,
-        ];
-        for (const lockId of selectedLockIds) {
-          const lockUpdate = await spacingLockCollection.updateOne(
-            { _id: lockId },
-            {
-              $inc: { revision: 1 },
-              $set: { updatedAt: new Date() },
-            },
-            { session: dbSession },
-          );
-          if (lockUpdate.matchedCount !== 1) {
-            throw new Error(`Trip-spacing lock is missing: ${lockId}`);
-          }
+      async acquireLocks(tx: TxClient, selectedDates: readonly string[]) {
+        for (const date of selectedDates) {
+          await acquireTripSpacingLock(tx, userId, date);
         }
+        await acquireTripSpacingLock(tx, userId, "pending-cap");
       },
-      async countPendingUnpaid(
-        dbSession: ClientSession,
-        pendingUserId: string,
-      ) {
-        return Trip.countDocuments({
-          userId: new Types.ObjectId(pendingUserId),
-          $or: [
-            { status: { $in: ["pending_payment", "waiting_list"] } },
-            {
-              status: "approved",
-              paymentStatus: { $nin: ["paid", "refunded"] },
-            },
-          ],
-        }).session(dbSession);
+      async countPendingUnpaid(tx: TxClient, pendingUserId: string) {
+        return tx.trip.count({
+          where: {
+            userId: pendingUserId,
+            OR: [
+              {
+                status: {
+                  in: [
+                    "pending_payment",
+                    "waiting_list",
+                    "private_ride_offered",
+                  ],
+                },
+                paymentStatus: { in: ["pending", "failed"] },
+              },
+              {
+                status: "approved",
+                paymentStatus: { notIn: ["paid", "refunded", "expired"] },
+              },
+            ],
+          },
+        });
       },
       async findSpacingWindows(
-        dbSession: ClientSession,
+        tx: TxClient,
         spacingUserId: string,
         selectedDates: readonly string[],
       ) {
-        const existingTrips = await Trip.find({
-          userId: new Types.ObjectId(spacingUserId),
-          date: { $in: selectedDates },
-          status: { $in: HOLDING_TRIP_STATUSES },
-        })
-          .select("date arrivalTime status requestId")
-          .session(dbSession)
-          .lean();
+        const existingTrips = await tx.trip.findMany({
+          where: {
+            userId: spacingUserId,
+            date: { in: [...selectedDates] },
+            status: { in: [...HOLDING_TRIP_STATUSES] },
+          },
+          select: {
+            date: true,
+            arrivalTime: true,
+            status: true,
+            requestId: true,
+          },
+        });
         return existingTrips.map((trip) => ({
           date: trip.date,
           arrivalTime: trip.arrivalTime,
           status: trip.status,
-          requestId: trip.requestId ? String(trip.requestId) : null,
+          requestId: trip.requestId ?? null,
         }));
       },
       async applyPromo(
-        dbSession: ClientSession,
+        tx: TxClient,
         promoUserId: string,
         tripId: string,
       ) {
@@ -961,7 +999,7 @@ export async function POST(req: NextRequest) {
           promoCode,
           promoUserId,
           tripId,
-          dbSession,
+          tx,
         );
         if (
           result.success &&
@@ -980,61 +1018,144 @@ export async function POST(req: NextRequest) {
         }
         return { success: false as const, message: result.message };
       },
-      async insert(
-        dbSession: ClientSession,
-        documents: InstanceType<typeof Trip>[],
-      ) {
-        await Trip.insertMany(documents, { session: dbSession });
+      async insert(tx: TxClient, documents: BuiltTripRecord[]) {
+        for (const doc of documents) {
+          await tx.trip.create({ data: doc.data });
+          if (doc.passengers.length > 0) {
+            await tx.tripPassenger.createMany({
+              data: doc.passengers.map((p) => ({
+                id: newEntityId(),
+                tripId: doc.id,
+                idx: p.idx,
+                sameAsMain: p.sameAsMain,
+                pickup: p.pickup,
+                dropoff: p.dropoff,
+              })),
+            });
+          }
+          if (doc.stops.length > 0) {
+            await tx.tripStop.createMany({
+              data: doc.stops.map((s) => ({
+                id: newEntityId(),
+                tripId: doc.id,
+                idx: s.idx,
+                pointAddress: s.pointAddress,
+                pointLat: s.pointLat,
+                pointLng: s.pointLng,
+                alighting: s.alighting,
+                boarding: s.boarding,
+                waitingMinutes: s.waitingMinutes,
+              })),
+            });
+          }
+        }
       },
     };
+
     const buildTripDocument = async (
       candidate: PreparedTripBatchCandidate<(typeof tripInstances)[number]>,
-    ) => {
+      tx: TxClient,
+    ): Promise<BuiltTripRecord> => {
       const instance = candidate.payload;
-      return new Trip({
-        _id: instance.id,
-        tripNumber: await nextSequence("tripNumber"),
-        regionCode: userRegion,
-        currencyCode: getCurrencyConfig(userRegion).code,
-        userId: new Types.ObjectId(userId),
+      const t = instance.trip;
+      const tripNumber = await nextPublicNumber("trip", tx);
+      const initialState = getInitialTripBookingState(
+        isWaitingListTrip && !requestId,
+        !isWaitingListTrip && t.rideType === "private",
+      );
+      const paidAt =
+        !isWaitingListTrip && t.rideType === "private" ? new Date() : null;
+
+      return {
+        id: instance.id,
+        tripNumber,
         date: candidate.date,
-        cycleIndex: instance.cycleIndex,
-        ...(requestId ? { requestId } : { batchId }),
-        ...instance.trip,
-        ...(note ? { note } : {}),
-        basePriceEgp: candidate.basePriceEgp,
         priceEgp: candidate.priceEgp,
-        ...(candidate.promoApply && {
-          appliedPromoCode: new Types.ObjectId(
-            candidate.promoApply.promoCodeId,
-          ),
-          promoDiscountType: candidate.promoApply.discountType,
-          promoDiscountValue: candidate.promoApply.discountValue,
-          promoDiscountAmountEgp: candidate.promoDiscountAmountEgp,
-        }),
-        ...getInitialTripBookingState(requestId ? false : isWaitingListTrip),
-      });
+        status: initialState.status,
+        paymentStatus: initialState.paymentStatus,
+        data: {
+          id: instance.id,
+          tripNumber,
+          regionCode: userRegion,
+          cityCode: activeRegion.cityCode,
+          currencyCode,
+          userId,
+          date: candidate.date,
+          cycleIndex: instance.cycleIndex,
+          requestId,
+          batchId: requestId ? null : batchId,
+          pickupAddress: t.pickup.address,
+          pickupLat: t.pickup.lat,
+          pickupLng: t.pickup.lng,
+          dropoffAddress: t.dropoff.address,
+          dropoffLat: t.dropoff.lat,
+          dropoffLng: t.dropoff.lng,
+          vehicleType: t.vehicleType,
+          rideType: t.rideType,
+          arrivalTime: t.arrivalTime,
+          pickupTime: t.pickupTime,
+          distanceKm: t.distanceKm,
+          durationMinutes: t.durationMinutes,
+          routeCoordinates: (t.routeCoordinates ?? null) as Prisma.InputJsonValue,
+          basePriceMinor: toMinor(candidate.basePriceEgp),
+          priceMinor: toMinor(candidate.priceEgp),
+          appliedPromoCodeId: candidate.promoApply?.promoCodeId ?? null,
+          promoDiscountType: candidate.promoApply?.discountType ?? null,
+          promoDiscountValue: candidate.promoApply?.discountValue ?? null,
+          promoDiscountMinor: candidate.promoApply
+            ? toOptionalMinor(candidate.promoDiscountAmountEgp)
+            : null,
+          note: note || null,
+          extraPassengers: t.extraPassengers,
+          preferedGender: t.preferedGender,
+          numberOfPassengers: t.numberOfPassengers,
+          pickupStation: (t.pickupStation ?? null) as Prisma.InputJsonValue,
+          dropoffStation: (t.dropoffStation ?? null) as Prisma.InputJsonValue,
+          pickupStationOptions: (t.pickupStationOptions ??
+            null) as unknown as Prisma.InputJsonValue,
+          dropoffStationOptions: (t.dropoffStationOptions ??
+            null) as unknown as Prisma.InputJsonValue,
+          walkingMinToStation: t.walkingMinToStation ?? null,
+          walkingMinFromStation: t.walkingMinFromStation ?? null,
+          status: initialState.status,
+          paymentStatus: initialState.paymentStatus,
+          paidAt,
+        },
+        passengers: t.passengers.map((p, idx) => ({
+          idx,
+          sameAsMain: p.sameAsMain,
+          pickup: (p.pickup ?? null) as Prisma.InputJsonValue,
+          dropoff: (p.dropoff ?? null) as Prisma.InputJsonValue,
+        })),
+        stops: t.stops.map((s, idx) => ({
+          idx,
+          pointAddress: s.point!.address,
+          pointLat: s.point!.lat,
+          pointLng: s.point!.lng,
+          alighting: s.alighting,
+          boarding: s.boarding,
+          waitingMinutes: s.waitingMinutes,
+        })),
+      };
     };
+
     const groupResult = requestId
       ? await createRequestGroupWith<
-          ClientSession,
-          InstanceType<typeof Trip>,
-          InstanceType<typeof Request>,
+          TxClient,
+          BuiltTripRecord,
+          BuiltRequestRecord,
           (typeof tripInstances)[number]
         >(
           {
             ...batchStore,
-            async saveRequest(
-              dbSession: ClientSession,
-              request: InstanceType<typeof Request>,
-            ) {
-              await saveRequestGroup(request, dbSession);
+            async saveRequest(tx: TxClient, request: BuiltRequestRecord) {
+              await tx.request.create({ data: request.data });
             },
           },
           {
             userId,
             dates,
-            allowedDates: bookingWindow(),
+            allowedDates: allowedBookingDates,
             routeCount: serverTrips.length,
             cycleCount: trips.length,
             candidates: batchCandidates,
@@ -1042,27 +1163,44 @@ export async function POST(req: NextRequest) {
             promoCode,
             computeDiscountedPrice: computePromoDiscountedPrice,
             buildDocument: buildTripDocument,
-            buildRequest: (candidates, documents, amountEgp) =>
-              new Request({
-                _id: requestId,
-                userId: new Types.ObjectId(userId),
-                regionCode: userRegion,
-                currencyCode: getCurrencyConfig(userRegion).code,
-                tripIds: documents.map((trip) => trip._id),
-                dates: candidates.map((candidate) => candidate.date),
+            buildRequest: (candidates, _documents, amountEgp) => {
+              const status = isWaitingListTrip
+                ? "waiting_list"
+                : requiresPayment
+                  ? "pending_payment"
+                  : "submitted";
+              const paymentStatus =
+                isWaitingListTrip || requiresPayment ? "pending" : "paid";
+              return {
+                id: requestId,
                 amountEgp,
-                note,
-                paymentStatus: "pending",
-                status: isWaitingListTrip ? "waiting_list" : "pending_payment",
-              }),
+                status,
+                paymentStatus,
+                data: {
+                  id: requestId,
+                  userId,
+                  regionCode: userRegion,
+                  cityCode: activeRegion.cityCode,
+                  currencyCode,
+                  dates: candidates.map((candidate) => candidate.date),
+                  amountMinor: toMinor(amountEgp),
+                  note,
+                  paymentStatus,
+                  status,
+                  paidAt:
+                    !isWaitingListTrip && !requiresPayment ? new Date() : null,
+                },
+              };
+            },
           },
         )
       : null;
+
     const batchResult =
       groupResult ??
       (await createTripBatchWith<
-        ClientSession,
-        InstanceType<typeof Trip>,
+        TxClient,
+        BuiltTripRecord,
         (typeof tripInstances)[number]
       >(batchStore, {
         userId,
@@ -1076,11 +1214,11 @@ export async function POST(req: NextRequest) {
 
     const tripDocuments = batchResult.documents;
     if (groupResult) {
-      const requestId = String(groupResult.request._id);
-      const tripIds = tripDocuments.map((trip) => String(trip._id));
+      const reqId = groupResult.request.id;
+      const tripIds = tripDocuments.map((trip) => trip.id);
       logMultiDayEvent({
         event: "group_created",
-        requestId,
+        requestId: reqId,
         userId,
         counts: { dates: dates.length, trips: tripIds.length },
       });
@@ -1092,33 +1230,35 @@ export async function POST(req: NextRequest) {
       const promoCodePartiallyApplied =
         promoCodeAppliedTrips > 0 &&
         promoCodeAppliedTrips < groupResult.candidates.length;
-      const promoCodeUnavailable = Boolean(promoCode) && !promoCodeApplied;
+      const promoCodeUnavailable =
+        Boolean(promoCode && hasPromoEligibleTrips) && !promoCodeApplied;
       const promoFailureMessage = groupResult.promoFailureMessage;
 
       if (isWaitingListTrip) {
         try {
           const routeSummary = `${serverTrips[0].pickup.address} → ${serverTrips[0].dropoff.address}`;
           await notifyAdminsOfWaitingListRequest({
-            requestId,
+            requestId: reqId,
             userId,
             tripCount: tripIds.length,
             date: dates[0],
             routeSummary,
           });
-          const admins = await User.find({ role: "admin" })
-            .select("_id")
-            .lean();
+          const admins = await prisma.user.findMany({
+            where: { role: "admin" },
+            select: { id: true },
+          });
           await createNotifications(
             admins.map((admin) => ({
-              userId: String(admin._id),
+              userId: admin.id,
               type: "waiting_list_created",
               title: "New multi-day shared-ride Request",
               body: `${tripIds.length} days are waiting for review: ${routeSummary}.`,
               titleAr: "طلب رحلة مشتركة متعدد الأيام",
               bodyAr: `${tripIds.length} أيام مستنية المراجعة: ${routeSummary}.`,
               data: {
-                requestId,
-                bookingId: requestId,
+                requestId: reqId,
+                bookingId: reqId,
                 tripIds,
                 tripCount: tripIds.length,
                 linkUrl: "/admin/waiting-list",
@@ -1128,7 +1268,7 @@ export async function POST(req: NextRequest) {
           );
         } catch (error) {
           console.error(
-            `[Waiting list] Admin notification failed for Request ${requestId}:`,
+            `[Waiting list] Admin notification failed for Request ${reqId}:`,
             error,
           );
         }
@@ -1140,33 +1280,38 @@ export async function POST(req: NextRequest) {
           type: "request_created",
           title: isWaitingListTrip
             ? "Your shared-ride Request was received"
-            : "Your Request is ready for payment",
+            : requiresPayment
+              ? "Your Request is ready for payment"
+              : "Your private-ride Request is confirmed",
           body: isWaitingListTrip
             ? `Your ${tripIds.length}-day Request is waiting for review.`
-            : `Your ${tripIds.length}-day Request is ready for payment.`,
+            : requiresPayment
+              ? `Your ${tripIds.length}-day Request is ready for payment.`
+              : `Your ${tripIds.length}-day Request is confirmed at no charge.`,
           data: {
-            requestId,
-            bookingId: requestId,
+            requestId: reqId,
+            bookingId: reqId,
             tripIds,
             linkUrl: "/my-trips",
             amountEgp,
             waitlist: isWaitingListTrip,
+            requiresPayment,
           },
         });
       } catch (error) {
         console.error(
-          `[Trip booking] Passenger notification failed for Request ${requestId}:`,
+          `[Trip booking] Passenger notification failed for Request ${reqId}:`,
           error,
         );
       }
 
       return NextResponse.json(
         {
-          requestId,
-          bookingId: requestId,
+          requestId: reqId,
+          bookingId: reqId,
           tripIds,
           trips: tripDocuments.map((trip) => ({
-            id: String(trip._id),
+            id: trip.id,
             tripNumber: trip.tripNumber,
             date: trip.date,
             priceEgp: trip.priceEgp,
@@ -1177,7 +1322,7 @@ export async function POST(req: NextRequest) {
           status: groupResult.request.status,
           paymentStatus: groupResult.request.paymentStatus,
           waitlist: isWaitingListTrip,
-          requiresPayment: !isWaitingListTrip,
+          requiresPayment,
           promoCode,
           promoCodeApplied,
           promoCodeAppliedTrips,
@@ -1204,9 +1349,10 @@ export async function POST(req: NextRequest) {
     const promoCodePartiallyApplied =
       promoCodeAppliedTrips > 0 &&
       promoCodeAppliedTrips < batchResult.candidates.length;
-    const promoCodeUnavailable = Boolean(promoCode) && !promoCodeApplied;
+    const promoCodeUnavailable =
+      Boolean(promoCode && hasPromoEligibleTrips) && !promoCodeApplied;
     const promoFailureMessage = batchResult.promoFailureMessage;
-    const tripIds = tripDocuments.map((trip) => String(trip._id));
+    const tripIds = tripDocuments.map((trip) => trip.id);
     const representativeTripId = tripIds[0];
 
     if (isWaitingListTrip) {
@@ -1218,10 +1364,13 @@ export async function POST(req: NextRequest) {
           date: dates[0],
           routeSummary: `${serverTrips[0].pickup.address} → ${serverTrips[0].dropoff.address}`,
         });
-        const admins = await User.find({ role: "admin" }).select("_id").lean();
+        const admins = await prisma.user.findMany({
+          where: { role: "admin" },
+          select: { id: true },
+        });
         await createNotifications(
           buildWaitingListCreatedTripBatchAdminNotifications({
-            adminIds: admins.map((admin) => String(admin._id)),
+            adminIds: admins.map((admin) => admin.id),
             tripId: representativeTripId,
             batchId,
             tripCount: tripIds.length,
@@ -1242,10 +1391,14 @@ export async function POST(req: NextRequest) {
         type: "request_created",
         title: isWaitingListTrip
           ? "Shared-ride trips received"
-          : "Trips ready for payment",
+          : requiresPayment
+            ? "Trips ready for payment"
+            : "Private trips confirmed",
         body: isWaitingListTrip
           ? `Your ${tripIds.length} shared-ride ${tripIds.length === 1 ? "trip is" : "trips are"} waiting for review.`
-          : `Your ${tripIds.length} ${tripIds.length === 1 ? "trip is" : "trips are"} ready for payment.`,
+          : requiresPayment
+            ? `Your ${tripIds.length} ${tripIds.length === 1 ? "trip is" : "trips are"} ready for payment.`
+            : `Your ${tripIds.length} private ${tripIds.length === 1 ? "trip is" : "trips are"} confirmed at no charge.`,
         data: {
           batchId,
           tripIds,
@@ -1253,6 +1406,7 @@ export async function POST(req: NextRequest) {
           linkUrl: "/my-trips",
           amountEgp,
           waitlist: isWaitingListTrip,
+          requiresPayment,
         },
       });
     } catch (error) {
@@ -1265,10 +1419,17 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       {
         ...batchResponse,
+        trips: tripDocuments.map((trip) => ({
+          id: trip.id,
+          date: trip.date,
+          priceEgp: trip.priceEgp,
+          status: trip.status,
+          paymentStatus: trip.paymentStatus,
+        })),
+        requiresPayment,
         ...(isWaitingListTrip
           ? {
               status: "waiting_list",
-              requiresPayment: false,
             }
           : {}),
         promoCode,
@@ -1291,7 +1452,7 @@ export async function POST(req: NextRequest) {
             ? "TRIP_SPACING_CONFLICT"
             : err instanceof TooManyPendingTripsError
               ? "TOO_MANY_PENDING_TRIPS"
-              : isTransientBookingConflict(err)
+              : isTransientTxConflict(err)
                 ? "BOOKING_BUSY"
                 : "CREATION_FAILED";
       logMultiDayEvent({
@@ -1329,7 +1490,7 @@ export async function POST(req: NextRequest) {
         { status: 409 },
       );
     }
-    if (isTransientBookingConflict(err)) {
+    if (isTransientTxConflict(err)) {
       return NextResponse.json(
         {
           errorCode: "BOOKING_BUSY",

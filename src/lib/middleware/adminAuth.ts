@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
 import { hasPermission, type PermissionKey } from "@/lib/auth/permissions";
 import {
   RegionAccessError,
@@ -27,6 +27,7 @@ type RegionAdminAuthSuccess = AdminAuthSuccess & {
 export function adminAuth(
   requiredPermission: PermissionKey | undefined,
   requestedRegion: string | null,
+  requestedCity?: string | null,
 ): Promise<AdminAuthFailure | RegionAdminAuthSuccess>;
 export function adminAuth(
   requiredPermission?: PermissionKey,
@@ -34,19 +35,20 @@ export function adminAuth(
 export async function adminAuth(
   requiredPermission?: PermissionKey,
   requestedRegion?: string | null,
+  requestedCity?: string | null,
 ): Promise<AdminAuthFailure | AdminAuthSuccess | RegionAdminAuthSuccess> {
   const session = await getSession();
-  if (!session) {
+  if (!session || !isValidEntityId(session.userId)) {
     return {
       authorized: false as const,
       response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
     };
   }
 
-  await connectDB();
-  const user = await User.findById(session.userId)
-    .select("role permissions")
-    .lean<{ role?: string; permissions?: string[] }>();
+  const user = await prisma.user.findUnique({
+    where: { id: session.userId },
+    select: { role: true, permissions: true },
+  });
 
   if (!user || user.role !== "admin") {
     return {
@@ -76,6 +78,8 @@ export async function adminAuth(
       const region = await resolveActiveRegion({
         userId: session.userId,
         requested: requestedRegion,
+        requestedCity,
+        allowInactiveCity: true,
       });
       return {
         authorized: true as const,

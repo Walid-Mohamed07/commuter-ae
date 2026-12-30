@@ -2,18 +2,20 @@ import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { NextRequest, NextResponse } from "next/server";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Availability } from "@/models/Availability";
-import { Driver } from "@/models/Driver";
-import { Trip } from "@/models/Trip";
-import { User } from "@/models/User";
-import { Station } from "@/models/Station";
+import { prisma } from "@/lib/db/prisma";
+import { mapAvailabilityToDto } from "@/lib/repositories/ride.repo";
 import {
   fetchDirectionsMatrix,
   isMatrixProvider,
 } from "@/app/api/directions/route";
 import { haversineKm } from "@/lib/geo/stations";
 import { VEHICLES, VEHICLE_LIST } from "@/lib/config/vehicles";
+
+function extractStationId(station: unknown): number | null {
+  if (!station || typeof station !== "object") return null;
+  const raw = (station as { id?: unknown }).id;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -195,10 +197,11 @@ const PRIVATE_HEADER_LABELS: Record<string, string> = {
 };
 
 const CAR_TYPE_TO_VEHICLE_TYPE: Record<string, number> = {
-  private: 1,
+  passenger_car: 1,
   taxi: 2,
   van: 3,
   microbus: 4,
+  minibus: 5,
 };
 
 const DISTANCE_MATRIX_FACTOR = 1.081;
@@ -335,10 +338,12 @@ function getExcelValueForColumn<T extends PrivateRow | SharedRow>(
 }
 
 export async function GET(req: NextRequest) {
-  const auth = await adminAuth();
+  const auth = await adminAuth(
+    undefined,
+    req.nextUrl.searchParams.get("region"),
+    req.nextUrl.searchParams.get("cityCode"),
+  );
   if (!auth.authorized) return auth.response;
-
-  await connectDB();
 
   const requestedDate = req.nextUrl.searchParams.get("date")?.trim();
   const targetDate = requestedDate || getTomorrowDate();
@@ -383,79 +388,92 @@ export async function GET(req: NextRequest) {
 
   const targetAvailabilityWeekday = getAvailabilityWeekday(targetDate);
 
-  const privateTrips = await Trip.find({
-    date: targetDate,
-    status: "submitted",
-    paymentStatus: "paid",
-    vehicleType: { $in: ["private_car", "taxi_private"] },
-  }).lean<
-    {
-      tripNumber: number;
-      userId: unknown;
-      regionCode?: string | null;
-      pickup?: { lat: number; lng: number };
-      dropoff?: { lat: number; lng: number };
-      pickupStation?: { id: number };
-      dropoffStation?: { id: number };
-      stops?: {
-        point?: { address: string; lat: number; lng: number };
-        alighting?: number;
-        boarding?: number;
-        waitingMinutes?: number;
-      }[];
-      pickupTime: string;
-      arrivalTime: string;
-      vehicleType: string;
-      numberOfPassengers: number;
-    }[]
-  >();
+  const privateTripRows = await prisma.trip.findMany({
+    where: {
+      date: targetDate,
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+      status: "submitted",
+      paymentStatus: "paid",
+      vehicleType: { in: ["private_car", "taxi_private"] },
+    },
+    include: {
+      stops: { orderBy: { idx: "asc" } },
+    },
+  });
+  const privateTrips = privateTripRows.map((trip) => ({
+    tripNumber: trip.tripNumber,
+    userId: trip.userId,
+    regionCode: trip.regionCode,
+    pickup: {
+      address: trip.pickupAddress,
+      lat: trip.pickupLat,
+      lng: trip.pickupLng,
+    },
+    dropoff: {
+      address: trip.dropoffAddress,
+      lat: trip.dropoffLat,
+      lng: trip.dropoffLng,
+    },
+    pickupStation: { id: extractStationId(trip.pickupStation) },
+    dropoffStation: { id: extractStationId(trip.dropoffStation) },
+    stops: trip.stops.map((s) => ({
+      point: { address: s.pointAddress, lat: s.pointLat, lng: s.pointLng },
+      alighting: s.alighting,
+      boarding: s.boarding,
+      waitingMinutes: s.waitingMinutes,
+    })),
+    pickupTime: trip.pickupTime,
+    arrivalTime: trip.arrivalTime,
+    vehicleType: trip.vehicleType,
+    numberOfPassengers: trip.numberOfPassengers,
+  }));
 
-  const sharedTrips = await Trip.find({
-    date: targetDate,
-    status: "submitted",
-    paymentStatus: "paid",
-    vehicleType: { $in: ["taxi_shared", "van_shared", "microbus_shared"] },
-  }).lean<
-    {
-      tripNumber: number;
-      userId: unknown;
-      regionCode?: string | null;
-      pickupStation?: { id: number };
-      dropoffStation?: { id: number };
-      pickupTime: string;
-      arrivalTime: string;
-      vehicleType: string;
-      extraPassengers: number;
-    }[]
-  >();
+  const sharedTripRows = await prisma.trip.findMany({
+    where: {
+      date: targetDate,
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+      status: "submitted",
+      paymentStatus: "paid",
+      vehicleType: {
+        in: ["shared_car", "taxi_shared", "van_shared", "microbus_shared"],
+      },
+    },
+  });
+  const sharedTrips = sharedTripRows.map((trip) => ({
+    tripNumber: trip.tripNumber,
+    userId: trip.userId,
+    regionCode: trip.regionCode,
+    pickup: {
+      address: trip.pickupAddress,
+      lat: trip.pickupLat,
+      lng: trip.pickupLng,
+    },
+    dropoff: {
+      address: trip.dropoffAddress,
+      lat: trip.dropoffLat,
+      lng: trip.dropoffLng,
+    },
+    pickupStation: { id: extractStationId(trip.pickupStation) },
+    dropoffStation: { id: extractStationId(trip.dropoffStation) },
+    pickupTime: trip.pickupTime,
+    arrivalTime: trip.arrivalTime,
+    vehicleType: trip.vehicleType,
+    extraPassengers: trip.extraPassengers,
+  }));
 
-  const targetRegionCodes = Array.from(
-    new Set(
-      [...privateTrips, ...sharedTrips]
-        .map((trip) => trip.regionCode)
-        .filter((regionCode): regionCode is string => Boolean(regionCode)),
-    ),
-  );
-
-  const availabilities = targetAvailabilityWeekday
-    ? await Availability.find({
-        dayOfWeek: targetAvailabilityWeekday,
-        active: true,
-      }).lean<
-        {
-          _id: unknown;
-          driverId: unknown;
-          dayOfWeek: string;
-          origin: { lat: number; lng: number };
-          destination?: { lat: number; lng: number } | null;
-          startNearestStation?: { id: number };
-          destinationNearestStation?: { id: number };
-          startTime: string;
-          endTime: string;
-          active: boolean;
-        }[]
-      >()
+  const availabilityRowsDb = targetAvailabilityWeekday
+    ? await prisma.availability.findMany({
+        where: {
+          regionCode: auth.region.code,
+          cityCode: auth.region.cityCode,
+          dayOfWeek: targetAvailabilityWeekday,
+          active: true,
+        },
+      })
     : [];
+  const availabilities = availabilityRowsDb.map(mapAvailabilityToDto);
 
   const userIds = Array.from(
     new Set([
@@ -465,16 +483,24 @@ export async function GET(req: NextRequest) {
     ]),
   );
 
-  const users = await User.find({ _id: { $in: userIds } })
-    .select("userNumber")
-    .lean<{ _id: unknown; userNumber: number }[]>();
+  const users =
+    userIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, userNumber: true },
+        })
+      : [];
   const userNumberMap = new Map(
-    users.map((u) => [String(u._id), u.userNumber]),
+    users.map((u) => [String(u.id), u.userNumber]),
   );
 
-  const drivers = await Driver.find({ userId: { $in: userIds } })
-    .select("userId carType")
-    .lean<{ userId: unknown; carType?: string }[]>();
+  const drivers =
+    userIds.length > 0
+      ? await prisma.driver.findMany({
+          where: { userId: { in: userIds } },
+          select: { userId: true, carType: true },
+        })
+      : [];
   const carTypeMap = new Map(
     drivers.map((driver) => [String(driver.userId), driver.carType]),
   );
@@ -483,6 +509,7 @@ export async function GET(req: NextRequest) {
   const syntheticStationKeyToId = new Map<string, number>();
   const syntheticStationCoordinateToId = new Map<string, number>();
   const stopStationIdRef = { current: 5000 };
+  const sharedStationIdRef = { current: 6000 };
   const privateStationIdRef = { current: 7000 };
   const availabilityStationIdRef = { current: 8000 };
 
@@ -620,36 +647,34 @@ export async function GET(req: NextRequest) {
     return row;
   });
 
-  const sharedRows: SharedRow[] = sharedTrips.map((trip) => ({
-    Ride_ID: trip.tripNumber,
-    Pass_ID: userNumberMap.get(String(trip.userId)) ?? null,
-    Origin_Reg_ID: trip.pickupStation?.id ?? null,
-    Dest_Reg_ID: trip.dropoffStation?.id ?? null,
-    readyFrom: trip.pickupTime,
-    shouldArrivebefore: trip.arrivalTime,
-    Ride_Type:
-      VEHICLES[trip.vehicleType as keyof typeof VEHICLES]?.trip_type ?? 0,
-    Origin_Boarding: trip.extraPassengers + 1,
-  }));
-
-  const existingStationIds = Array.from(
-    new Set(
-      sharedRows
-        .flatMap((row) => [row.Origin_Reg_ID, row.Dest_Reg_ID])
-        .filter(
-          (id): id is number => typeof id === "number" && Number.isFinite(id),
-        ),
-    ),
+  const existingStationRows = await prisma.station.findMany({
+    where: {
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+    },
+    select: {
+      objectId: true,
+      name: true,
+      lat: true,
+      lng: true,
+      regionCode: true,
+      zones: true,
+      direction: true,
+      description: true,
+    },
+  });
+  const existingStations: StationInfo[] = existingStationRows.map(
+    (station) => ({
+      objectId: station.objectId,
+      name: station.name,
+      lat: station.lat,
+      lng: station.lng,
+      ...(station.regionCode ? { regionCode: station.regionCode } : {}),
+      zones: station.zones,
+      direction: station.direction,
+      description: station.description,
+    }),
   );
-
-  const existingStations = await Station.find({
-    objectId: { $in: existingStationIds },
-    ...(targetRegionCodes.length > 0
-      ? { regionCode: { $in: targetRegionCodes } }
-      : {}),
-  })
-    .select("objectId name lat lng regionCode zones direction description")
-    .lean<StationInfo[]>();
   const existingStationCoordinateToId = new Map(
     existingStations.map((station) => [
       buildCoordinateKey(station.lat, station.lng),
@@ -657,11 +682,12 @@ export async function GET(req: NextRequest) {
     ]),
   );
 
-  function resolveAvailabilityStationNo(
+  function resolveCoordinateStationNo(
     point:
       | { lat: number; lng: number; address?: string | null }
       | null
       | undefined,
+    nextIdRef: { current: number },
   ) {
     if (point?.lat == null || point?.lng == null) return null;
 
@@ -672,15 +698,45 @@ export async function GET(req: NextRequest) {
 
     if (existingStationId != null) return existingStationId;
 
-    return addSyntheticStation(point, availabilityStationIdRef);
+    return addSyntheticStation(point, nextIdRef);
   }
+
+  function resolveSharedStationNo(
+    stationId: number | null | undefined,
+    point:
+      | { lat: number; lng: number; address?: string | null }
+      | null
+      | undefined,
+  ) {
+    if (typeof stationId === "number" && Number.isFinite(stationId)) {
+      return stationId;
+    }
+
+    return resolveCoordinateStationNo(point, sharedStationIdRef);
+  }
+
+  const sharedRows: SharedRow[] = sharedTrips.map((trip) => ({
+    Ride_ID: trip.tripNumber,
+    Pass_ID: userNumberMap.get(String(trip.userId)) ?? null,
+    Origin_Reg_ID: resolveSharedStationNo(trip.pickupStation?.id, trip.pickup),
+    Dest_Reg_ID: resolveSharedStationNo(trip.dropoffStation?.id, trip.dropoff),
+    readyFrom: trip.pickupTime,
+    shouldArrivebefore: trip.arrivalTime,
+    Ride_Type:
+      VEHICLES[trip.vehicleType as keyof typeof VEHICLES]?.trip_type ?? 0,
+    Origin_Boarding: trip.extraPassengers + 1,
+  }));
 
   const availabilityRows: AvailabilityRow[] = availabilities.map(
     (availability) => {
       const carType = carTypeMap.get(String(availability.driverId));
-      const startStationNo = resolveAvailabilityStationNo(availability.origin);
-      const endStationNo = resolveAvailabilityStationNo(
+      const startStationNo = resolveCoordinateStationNo(
+        availability.origin,
+        availabilityStationIdRef,
+      );
+      const endStationNo = resolveCoordinateStationNo(
         availability.destination,
+        availabilityStationIdRef,
       );
       return {
         driverId: userNumberMap.get(String(availability.driverId)) ?? null,
@@ -710,14 +766,36 @@ export async function GET(req: NextRequest) {
     ),
   );
 
-  const stations = await Station.find({
-    objectId: { $in: stationIds },
-    ...(targetRegionCodes.length > 0
-      ? { regionCode: { $in: targetRegionCodes } }
-      : {}),
-  })
-    .select("objectId name lat lng regionCode zones direction description")
-    .lean<StationInfo[]>();
+  const stationRows =
+    stationIds.length > 0
+      ? await prisma.station.findMany({
+          where: {
+            objectId: { in: stationIds },
+            regionCode: auth.region.code,
+            cityCode: auth.region.cityCode,
+          },
+          select: {
+            objectId: true,
+            name: true,
+            lat: true,
+            lng: true,
+            regionCode: true,
+            zones: true,
+            direction: true,
+            description: true,
+          },
+        })
+      : [];
+  const stations: StationInfo[] = stationRows.map((station) => ({
+    objectId: station.objectId,
+    name: station.name,
+    lat: station.lat,
+    lng: station.lng,
+    ...(station.regionCode ? { regionCode: station.regionCode } : {}),
+    zones: station.zones,
+    direction: station.direction,
+    description: station.description,
+  }));
 
   const stationMap = new Map(
     stations.map((station) => [station.objectId, station]),

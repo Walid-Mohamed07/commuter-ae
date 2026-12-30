@@ -1,12 +1,9 @@
 import "server-only";
-import { Vehicle } from "@/models/Vehicle";
 import { ensureVehicleSeed } from "@/lib/db/seedVehicles";
+import { listVehiclesWithConfigs } from "@/lib/repositories/catalog.repo";
 import { vehicleForRegion } from "@/lib/vehicles/regionConfig";
 import type { RegionCode } from "@/lib/config/regions";
-import {
-  VEHICLES,
-  type VehicleConfig,
-} from "@/lib/config/vehicles";
+import { VEHICLES, type VehicleConfig } from "@/lib/config/vehicles";
 
 const TTL_MS = 60_000;
 let cache: {
@@ -19,23 +16,30 @@ export function invalidateVehiclesCache() {
 }
 
 /** DB-authoritative vehicle config map, cached briefly, falls back to the static seed. */
-export async function getVehicles(region?: RegionCode): Promise<Record<string, VehicleConfig>> {
-  if (!region && cache && cache.expiresAt > Date.now()) return cache.map;
+export async function getVehicles(
+  region?: RegionCode,
+  cityCode?: string,
+): Promise<Record<string, VehicleConfig>> {
+  if (!region && !cityCode && cache && cache.expiresAt > Date.now())
+    return cache.map;
 
   try {
     await ensureVehicleSeed();
-    const docs = await Vehicle.find({}).lean<(VehicleConfig & { key: string })[]>();
+    const docs = (await listVehiclesWithConfigs()) as unknown as Array<
+      VehicleConfig & { key: string }
+    >;
 
     const map: Record<string, VehicleConfig> = {};
     for (const d of docs) {
-      const scoped = region ? vehicleForRegion(d, region) : d;
+      const scoped = region ? vehicleForRegion(d, region, cityCode) : d;
       if (!scoped) continue;
       const fallback = VEHICLES[scoped.key];
       map[scoped.key] = {
         key: scoped.key,
         label: scoped.label,
         rate: scoped.rate,
-        additional_rate: scoped.additional_rate ?? fallback?.additional_rate ?? 0,
+        additional_rate:
+          scoped.additional_rate ?? fallback?.additional_rate ?? 0,
         ride: scoped.ride,
         vehicle_type: scoped.vehicle_type ?? fallback?.vehicle_type ?? 0,
         trip_type: scoped.trip_type ?? fallback?.trip_type ?? 0,
@@ -50,7 +54,7 @@ export async function getVehicles(region?: RegionCode): Promise<Record<string, V
         sortOrder: d.sortOrder ?? 0,
       };
     }
-    if (!region) cache = { map, expiresAt: Date.now() + TTL_MS };
+    if (!region && !cityCode) cache = { map, expiresAt: Date.now() + TTL_MS };
     return map;
   } catch {
     return VEHICLES;

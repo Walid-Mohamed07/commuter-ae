@@ -1,4 +1,5 @@
 import { Schema, model, models, Types, type InferSchemaType } from "mongoose";
+import { TRIP_STATUSES } from "@/types/booking";
 
 export const PointSchema = new Schema(
   {
@@ -90,11 +91,12 @@ const PrivateRideOfferSchema = new Schema(
     priceEgp: { type: Number, required: true, min: 0 },
     offeredBy: { type: Types.ObjectId, ref: "User", required: true },
     offeredAt: { type: Date, required: true },
+    expiresAt: { type: Date, required: true },
     respondedAt: { type: Date, required: false, default: null },
     decision: {
       type: String,
       required: false,
-      enum: ["accepted", "cancelled"],
+      enum: ["accepted", "cancelled", "expired"],
     },
   },
   { _id: false },
@@ -118,10 +120,11 @@ const TripSchema = new Schema(
     batchId: { type: String, required: false, index: true },
     regionCode: {
       type: String,
-      enum: ["EG-CAIRO", "SA", "AE-ABU-DHABI"],
+      enum: ["EGY", "KSA", "UAE"],
       default: null,
       index: true,
     },
+    cityCode: { type: String, required: false, trim: true, lowercase: true, index: true },
     currencyCode: {
       type: String,
       enum: ["EGP", "SAR", "AED"],
@@ -252,23 +255,7 @@ const TripSchema = new Schema(
       type: String,
       required: true,
       default: "pending_payment",
-      enum: [
-        "pending_payment",
-        "waiting_list",
-        "private_ride_offered",
-        "approved",
-        "rejected",
-        "submitted",
-        "matched",
-        "nomatch",
-        "confirmed",
-        "active",
-        "completed",
-        "no_show",
-        "refunded",
-        "cancelled",
-        "time_out",
-      ],
+      enum: TRIP_STATUSES,
     },
     cancelledBy: {
       type: String,
@@ -286,6 +273,12 @@ const TripSchema = new Schema(
     pinVersion: { type: Number, required: true, min: 0, default: 0 },
     pinFailedAttempts: { type: Number, required: true, min: 0, default: 0 },
     pinLockedUntil: { type: Date, required: false },
+    pickupEtaNotifiedRideId: {
+      type: Types.ObjectId,
+      ref: "Ride",
+      required: false,
+    },
+    pickupEtaNotifiedAt: { type: Date, required: false },
     noShowAt: { type: Date, required: false, default: null },
     noShowReviewRequestedAt: { type: Date, required: false, default: null },
     summary: {
@@ -327,6 +320,7 @@ const TripSchema = new Schema(
             enum: ["processing", "completed", "failed"],
           },
           paymentId: { type: Types.ObjectId, ref: "Payment", required: true },
+          refundOperationId: { type: String, required: true },
           refundedAt: { type: Date },
           refundedBy: { type: Types.ObjectId, ref: "User", required: true },
           refundAmountEgp: { type: Number, required: true, min: 0 },
@@ -355,7 +349,31 @@ const TripSchema = new Schema(
 
 TripSchema.index({ requestId: 1, date: 1 });
 TripSchema.index({ userId: 1, date: -1 });
+TripSchema.index(
+  { userId: 1, date: 1, cycleIndex: 1 },
+  { name: "trip_user_date_cycle_asc" },
+);
+TripSchema.index({ userId: 1, createdAt: -1 });
+TripSchema.index({ userId: 1, requestId: 1, createdAt: -1 });
+TripSchema.index({ userId: 1, status: 1, date: -1 });
+TripSchema.index({ userId: 1, paymentStatus: 1, date: -1 });
+TripSchema.index({ userId: 1, regionCode: 1, cityCode: 1, date: -1 });
 TripSchema.index({ driverId: 1, date: -1 });
+TripSchema.index(
+  { driverId: 1, date: 1, cycleIndex: 1 },
+  { name: "trip_driver_date_cycle_asc" },
+);
+TripSchema.index(
+  { date: -1, pickupTime: -1 },
+  { name: "trip_admin_date_pickup_desc" },
+);
+TripSchema.index(
+  { requestId: 1, createdAt: 1, _id: 1 },
+  {
+    name: "trip_waiting_request_created_asc",
+    partialFilterExpression: { status: "waiting_list" },
+  },
+);
 TripSchema.index(
   { status: 1 },
   { partialFilterExpression: { status: "waiting_list" } },
@@ -367,6 +385,11 @@ const existingTripModel = models.Trip;
 if (existingTripModel && !existingTripModel.schema.path("regionCode")) {
   existingTripModel.schema.add({ regionCode: TripSchema.obj.regionCode });
 }
+if (existingTripModel && !existingTripModel.schema.path("cityCode")) {
+  existingTripModel.schema.add({
+    cityCode: { type: String, required: false, trim: true, lowercase: true, index: true },
+  });
+}
 if (existingTripModel && !existingTripModel.schema.path("preferedGender")) {
   existingTripModel.schema.add({
     preferedGender: TripSchema.obj.preferedGender,
@@ -376,6 +399,28 @@ if (existingTripModel && !existingTripModel.schema.path("privateRideOffer")) {
   existingTripModel.schema.add({
     privateRideOffer: TripSchema.obj.privateRideOffer,
   });
+}
+if (existingTripModel) {
+  const privateRideOfferPath =
+    existingTripModel.schema.path("privateRideOffer");
+  if (
+    privateRideOfferPath &&
+    "schema" in privateRideOfferPath &&
+    !privateRideOfferPath.schema.path("expiresAt")
+  ) {
+    privateRideOfferPath.schema.add({
+      expiresAt: PrivateRideOfferSchema.obj.expiresAt,
+    });
+  }
+  if (privateRideOfferPath && "schema" in privateRideOfferPath) {
+    const decisionPath = privateRideOfferPath.schema.path("decision");
+    if (decisionPath) {
+      decisionPath.validators = decisionPath.validators.filter(
+        (validator: { type?: string }) => validator.type !== "enum",
+      );
+      decisionPath.enum("accepted", "cancelled", "expired");
+    }
+  }
 }
 if (existingTripModel) {
   const statusPath = existingTripModel.schema.path("status");

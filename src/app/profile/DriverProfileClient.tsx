@@ -1,8 +1,10 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   User,
+  Camera,
   Loader2,
   Check,
   ArrowRight,
@@ -19,10 +21,16 @@ import SavedAddressesSection from "@/components/shared/SavedAddressesSection";
 import type { CarType } from "@/lib/config/driver";
 import type { SavedAddress } from "@/types/shared";
 import { useClientLocale } from "@/lib/locale.client";
+import {
+  DEFAULT_REGION,
+  REGION_LIST,
+  type RegionCode,
+} from "@/lib/config/regions";
 
 interface Props {
   userNumber: number;
   initialName: string;
+  initialProfilePic: string | null;
   email: string;
   initialPhone: string;
   initialPhoneVerified: boolean;
@@ -39,10 +47,11 @@ interface Props {
   plateDigits?: string;
   licenseExpiry?: string;
   carCapacity?: number;
-  documents: Record<string, string | null>;
   verificationStatus: "incomplete" | "pending" | "verified";
   profileSince: string;
   initialSavedAddresses: SavedAddress[];
+  initialRegion: RegionCode | null;
+  initialCityCode: string | null;
 }
 
 const labelStyle: React.CSSProperties = {
@@ -122,26 +131,109 @@ function saveButtonStyle(loading: boolean): React.CSSProperties {
 export default function DriverProfileClient({
   userNumber,
   initialName,
+  initialProfilePic,
   email,
   initialPhone,
   initialPhoneVerified,
   initialHasSecurityQuestion,
   gender: initialGender,
-  documents,
   verificationStatus,
   initialSavedAddresses,
+  initialRegion,
+  initialCityCode,
 }: Props) {
   const { dir, t } = useClientLocale();
+  const router = useRouter();
   const selectStyle = getSelectStyle(dir);
   // Personal info
   const [name, setName] = useState(initialName);
+  const [profilePic, setProfilePic] = useState(initialProfilePic);
+  const [uploadingProfilePic, setUploadingProfilePic] = useState(false);
+  const [profilePicError, setProfilePicError] = useState("");
+  const profilePicInputRef = useRef<HTMLInputElement | null>(null);
   const [phone, setPhone] = useState(initialPhone);
   const [gender, setGender] = useState(initialGender);
+  const [region, setRegion] = useState(initialRegion ?? DEFAULT_REGION);
+  const [cityCode, setCityCode] = useState(initialCityCode ?? "");
+  const [cities, setCities] = useState<
+    Array<{ regionCode: RegionCode; cityCode: string; name: string; nameAr: string }>
+  >([]);
   const [savingPersonal, setSavingPersonal] = useState(false);
   const [personalMsg, setPersonalMsg] = useState<{
     ok: boolean;
     text: string;
   } | null>(null);
+
+  async function handleProfilePicChange(
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    setUploadingProfilePic(true);
+    setProfilePicError("");
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const uploadResponse = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      const uploadData = await uploadResponse.json();
+      if (!uploadResponse.ok) {
+        setProfilePicError(uploadData.error ?? t("profile.upload_failed"));
+        return;
+      }
+
+      const saveResponse = await fetch("/api/auth/me", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: name.trim(),
+          profilePic: uploadData.path,
+        }),
+      });
+      const saveData = await saveResponse.json();
+      if (!saveResponse.ok) {
+        setProfilePicError(saveData.error ?? t("profile.save_failed"));
+        return;
+      }
+
+      setProfilePic(uploadData.path);
+      router.refresh();
+    } catch {
+      setProfilePicError(t("profile.network_error"));
+    } finally {
+      setUploadingProfilePic(false);
+      if (profilePicInputRef.current) profilePicInputRef.current.value = "";
+    }
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/regions", { cache: "no-store" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Unable to load operating cities.");
+        return (await response.json()) as {
+          cities: Array<{
+            regionCode: RegionCode;
+            cityCode: string;
+            name: string;
+            nameAr: string;
+          }>;
+        };
+      })
+      .then((data) => {
+        if (!cancelled) setCities(data.cities);
+      })
+      .catch(() => {
+        if (!cancelled)
+          setPersonalMsg({ ok: false, text: "Unable to load available cities." });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function savePersonal(e: React.FormEvent) {
     e.preventDefault();
@@ -159,6 +251,8 @@ export default function DriverProfileClient({
           name: name.trim(),
           phone: phone.trim(),
           gender,
+          regionCode: region,
+          cityCode,
         }),
       });
       const data = await res.json();
@@ -223,8 +317,20 @@ export default function DriverProfileClient({
             marginBottom: 28,
           }}
         >
-          <div
+          <input
+            ref={profilePicInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            hidden
+            onChange={handleProfilePicChange}
+          />
+          <button
+            type="button"
+            onClick={() => profilePicInputRef.current?.click()}
+            disabled={uploadingProfilePic}
+            aria-label={t("profile.change_picture")}
             style={{
+              position: "relative",
               width: 104,
               height: 104,
               borderRadius: "50%",
@@ -236,11 +342,13 @@ export default function DriverProfileClient({
               overflow: "hidden",
               border: "3px solid #ffffff",
               boxShadow: "0 0 0 1px #e8edf0, 0 8px 20px rgba(11,30,61,0.1)",
+              padding: 0,
+              cursor: uploadingProfilePic ? "default" : "pointer",
             }}
           >
-            {documents.profilePic ? (
+            {profilePic ? (
               <img
-                src={documents.profilePic}
+                src={profilePic}
                 alt="Profile"
                 style={{
                   width: "100%",
@@ -251,7 +359,27 @@ export default function DriverProfileClient({
             ) : (
               <User size={48} color="#fff" aria-hidden="true" />
             )}
-          </div>
+            <span
+              style={{
+                position: "absolute",
+                insetInlineEnd: 0,
+                bottom: 0,
+                width: 32,
+                height: 32,
+                borderRadius: "50%",
+                background: "#0B1E3D",
+                color: "#fff",
+                display: "grid",
+                placeItems: "center",
+              }}
+            >
+              {uploadingProfilePic ? (
+                <Loader2 size={16} className="spin" aria-hidden="true" />
+              ) : (
+                <Camera size={16} aria-hidden="true" />
+              )}
+            </span>
+          </button>
           <div style={{ minWidth: 0 }}>
             <div
               style={{
@@ -293,6 +421,14 @@ export default function DriverProfileClient({
               #{userNumber}
               {email ? ` · ${email}` : ""}
             </p>
+            {profilePicError && (
+              <p
+                role="alert"
+                style={{ margin: "6px 0 0", color: "#e74c3c", fontSize: 12 }}
+              >
+                {profilePicError}
+              </p>
+            )}
           </div>
         </div>
 
@@ -392,6 +528,54 @@ export default function DriverProfileClient({
               >
                 <option value="male">{t("gender.male")}</option>
                 <option value="female">{t("gender.female")}</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="driver-region" style={labelStyle}>
+                Region
+              </label>
+              <select
+                id="driver-region"
+                required
+                value={region}
+                onChange={(event) => {
+                  setRegion(event.target.value as RegionCode);
+                  setCityCode("");
+                }}
+                style={selectStyle}
+              >
+                {REGION_LIST.map((item) => (
+                  <option key={item.code} value={item.code}>
+                    {item.countryCode === "EG"
+                      ? "Egypt"
+                      : item.countryCode === "SA"
+                        ? "Saudi Arabia"
+                        : "United Arab Emirates"}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="driver-city" style={labelStyle}>
+                City/State
+              </label>
+              <select
+                id="driver-city"
+                required
+                value={cityCode}
+                onChange={(event) => setCityCode(event.target.value)}
+                style={selectStyle}
+              >
+                <option value="" disabled>
+                  Select a City/State
+                </option>
+                {cities
+                  .filter((city) => city.regionCode === region)
+                  .map((city) => (
+                    <option key={city.cityCode} value={city.cityCode}>
+                      {city.name}
+                    </option>
+                  ))}
               </select>
             </div>
             {personalMsg && (

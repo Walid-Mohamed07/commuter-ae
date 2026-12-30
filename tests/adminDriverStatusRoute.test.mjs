@@ -91,6 +91,7 @@ const documentFields = [
 function completeDriver(verificationStatus = "pending") {
   return {
     _id: driverId,
+    userId: "507f1f77bcf86cd799439012",
     verificationStatus,
     ...vehicleFields,
     documents: Object.fromEntries(documentFields.map((field) => [field, `/uploads/${field}.jpg`])),
@@ -168,6 +169,17 @@ test("verification succeeds for a complete profile", async () => {
   assert.equal(response.status, 200);
   assert.equal(body.driver.verificationStatus, "verified");
   assert.deepEqual(state.writes, [{ verificationStatus: "verified" }]);
+});
+
+test("verification requires the driver profile-picture document", async () => {
+  state.driver.documents.profilePic = null;
+
+  const response = await patchStatus("verified");
+  const body = await response.json();
+
+  assert.equal(response.status, 400);
+  assert.deepEqual(body.missingKeys, ["profilePic"]);
+  assert.deepEqual(body.missing, ["Profile picture"]);
 });
 
 test("requesting the current status succeeds without a write", async () => {

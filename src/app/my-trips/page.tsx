@@ -25,7 +25,6 @@ import {
 } from "@/lib/i18n";
 import { isSharedVehicle } from "@/lib/geo/stations";
 import { getSession } from "@/lib/auth/session";
-import { connectDB } from "@/lib/db/mongoose";
 import {
   listUserTrips,
   listDriverTrips,
@@ -125,6 +124,11 @@ function getStatusPill(locale: "en" | "ar") {
     },
     matched: {
       label: translate(locale, "status.ongoing"),
+      bg: "#00C2A8",
+      color: "#fff",
+    },
+    pickup_in_progress: {
+      label: translate(locale, "status.pickup_in_progress"),
       bg: "#00C2A8",
       color: "#fff",
     },
@@ -812,7 +816,7 @@ export default async function MyTripsPage({
   const session = await getSession();
   if (!session) redirect("/login?redirect=/my-trips");
   if (session.role === "admin") redirect("/admin/dashboard");
-  const [locale] = await Promise.all([getServerLocale(), connectDB()]);
+  const locale = await getServerLocale();
 
   const isDriver = session.role === "driver";
   const isPassenger = !isDriver;
@@ -856,11 +860,25 @@ export default async function MyTripsPage({
       ? "pending"
       : normalizePassengerTabKey(groupFilter ?? "all");
 
+  const passengerStatusGroup:
+    | "pending_payment"
+    | "upcoming"
+    | "ongoing"
+    | undefined =
+    groupFilter === "pending" || groupFilter === "pending_payment"
+      ? "pending_payment"
+      : groupFilter === "upcoming"
+        ? "upcoming"
+        : groupFilter === "ongoing"
+          ? "ongoing"
+          : undefined;
+
   const passengerListOptions = {
-    page: 1,
+    page,
     pageSize: PAGE_SIZE,
     groupByRequest: true,
-    fetchAll: true,
+    fetchAll: false,
+    statusGroup: passengerStatusGroup,
     dateFrom,
     dateTo,
   };
@@ -928,11 +946,8 @@ export default async function MyTripsPage({
     const view = buildTripTabView(result.rows, selectedTab, displayNow);
     tabCounts = view.counts;
     total = view.items.length;
-    paginationTotal = total;
-    const pageItems = view.items.slice(
-      (page - 1) * PAGE_SIZE,
-      page * PAGE_SIZE,
-    );
+    paginationTotal = result.totalRequests ?? result.total;
+    const pageItems = view.items;
     tripRows = pageItems.flatMap((item) =>
       item.kind === "request" ? item.trips : [item.trip],
     );
@@ -1938,16 +1953,6 @@ export default async function MyTripsPage({
                                           {rideTypeLabel(locale, ride.rideType)}
                                         </span>
                                       </div>
-                                      <span
-                                        style={{
-                                          fontWeight: 800,
-                                          fontSize: 16,
-                                          color: "#00C2A8",
-                                          fontVariantNumeric: "tabular-nums",
-                                        }}
-                                      >
-                                        {formatEgp(locale, ride.totalCost)}
-                                      </span>
                                     </div>
 
                                     <div
@@ -2114,11 +2119,6 @@ export default async function MyTripsPage({
                                                   1
                                                   ? "my_trips.passenger_singular_short"
                                                   : "my_trips.passenger_plural_short",
-                                              )}{" "}
-                                              ·{" "}
-                                              {formatEgp(
-                                                locale,
-                                                passenger.tripCost,
                                               )}
                                             </span>
                                           </div>
@@ -2522,45 +2522,53 @@ export default async function MyTripsPage({
                                       )}
                                     </span>
                                   </div>
-                                  <span
-                                    style={{
-                                      fontWeight: 800,
-                                      fontSize: 16,
-                                      color: "#00C2A8",
-                                      fontVariantNumeric: "tabular-nums",
-                                    }}
-                                  >
-                                    {formatEgp(locale, trip.priceEgp)}
-                                  </span>
+                                  {!isDriver && (
+                                    <span
+                                      style={{
+                                        fontWeight: 800,
+                                        fontSize: 16,
+                                        color: "#00C2A8",
+                                        fontVariantNumeric: "tabular-nums",
+                                      }}
+                                    >
+                                      {formatEgp(locale, trip.priceEgp)}
+                                    </span>
+                                  )}
                                 </div>
 
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    justifyContent: "space-between",
-                                    gap: 8,
-                                    marginBottom: 12,
-                                    fontSize: 12,
-                                    color: "#5A6A7A",
-                                  }}
-                                >
-                                  <span>
-                                    {translate(locale, "my_trips.trip_fare")}
-                                  </span>
-                                  <span
+                                {!isDriver && (
+                                  <div
                                     style={{
-                                      fontWeight: 700,
-                                      color: "#0B1E3D",
-                                      fontVariantNumeric: "tabular-nums",
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      gap: 8,
+                                      marginBottom: 12,
+                                      fontSize: 12,
+                                      color: "#5A6A7A",
                                     }}
                                   >
-                                    {translate(
-                                      locale,
-                                      "my_trips.request_total",
-                                    )}
-                                    : {formatEgp(locale, trip.bookingAmountEgp)}
-                                  </span>
-                                </div>
+                                    <span>
+                                      {translate(locale, "my_trips.trip_fare")}
+                                    </span>
+                                    <span
+                                      style={{
+                                        fontWeight: 700,
+                                        color: "#0B1E3D",
+                                        fontVariantNumeric: "tabular-nums",
+                                      }}
+                                    >
+                                      {translate(
+                                        locale,
+                                        "my_trips.request_total",
+                                      )}
+                                      :{" "}
+                                      {formatEgp(
+                                        locale,
+                                        trip.bookingAmountEgp,
+                                      )}
+                                    </span>
+                                  </div>
+                                )}
 
                                 <div
                                   style={{

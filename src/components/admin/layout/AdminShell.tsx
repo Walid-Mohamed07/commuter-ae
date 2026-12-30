@@ -10,6 +10,7 @@ import {
   Car,
   ChartNoAxesCombined,
   CarFront,
+  DatabaseBackup,
   Gauge,
   Gift,
   ListChecks,
@@ -23,13 +24,20 @@ import {
   SlidersHorizontal,
   TicketPercent,
   Users,
+  UserRound,
   X,
   AlertCircle,
 } from "lucide-react";
-import AdminLogoutButton from "@/components/admin/AdminLogoutButton";
 import AdminActivityBell from "@/components/admin/layout/AdminActivityBell";
-import type { RegionSlug } from "@/lib/config/regions";
+import AdminAccountMenu from "@/components/admin/layout/AdminAccountMenu";
+import type { RegionCode, RegionSlug } from "@/lib/config/regions";
 import { useClientLocale } from "@/lib/i18n/client";
+
+interface AdminIdentity {
+  name: string;
+  email: string;
+  profilePic: string | null;
+}
 
 interface AdminRegionOption {
   code: string;
@@ -37,10 +45,19 @@ interface AdminRegionOption {
   label: string;
 }
 
+interface AdminCityOption {
+  code: string;
+  label: string;
+}
+
 interface AdminShellProps {
   children: ReactNode;
   activeRegionSlug?: RegionSlug;
+  activeRegionCode?: RegionCode;
+  activeCityCode?: string;
+  operatingCities?: AdminCityOption[];
   allowedRegions?: AdminRegionOption[];
+  adminIdentity?: AdminIdentity | null;
 }
 
 const sections = [
@@ -110,6 +127,7 @@ const sections = [
     statKey: null,
   },
   { href: "/admin/vehicles", label: "Vehicles", icon: CarFront, statKey: null },
+  { href: "/admin/regions", label: "Regions", icon: MapPinned, statKey: null },
   {
     href: "/admin/availability",
     label: "Availability",
@@ -140,7 +158,14 @@ const sections = [
     icon: TicketPercent,
     statKey: null,
   },
+  {
+    href: "/admin/backups",
+    label: "DB backups",
+    icon: DatabaseBackup,
+    statKey: null,
+  },
   { href: "/admin/settings", label: "Settings", icon: Settings, statKey: null },
+  { href: "/admin/profile", label: "Profile", icon: UserRound, statKey: null },
   {
     href: "/admin/referral-settings",
     label: "Referral settings",
@@ -194,7 +219,11 @@ export function AdminTopbarActions({ children }: { children: ReactNode }) {
 export default function AdminShell({
   children,
   activeRegionSlug,
+  activeRegionCode,
+  activeCityCode,
+  operatingCities = [],
   allowedRegions = [],
+  adminIdentity,
 }: AdminShellProps) {
   const pathname = usePathname();
   const router = useRouter();
@@ -358,7 +387,25 @@ export default function AdminShell({
     router.refresh();
   }
 
+  async function changeCity(cityCode: string) {
+    if (!activeRegionCode) return;
+    const response = await fetch("/api/admin/active-city", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ regionCode: activeRegionCode, cityCode }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      window.alert(data.error ?? "Could not change active City/State.");
+      return;
+    }
+    router.refresh();
+  }
+
   function sidebarHref(href: string) {
+    if (activeRegionSlug && href === "/admin/profile") {
+      return `/${activeRegionSlug}${href}`;
+    }
     if (
       activeRegionSlug &&
       (href === "/admin/operation" || href === "/admin/stations")
@@ -367,6 +414,8 @@ export default function AdminShell({
     }
     return href;
   }
+
+  const currentRegion = pathname.match(/^\/(eg|sa|ae)(?=\/admin)/)?.[1];
 
   if (isAuthPage) return <div className="admin-shell">{children}</div>;
 
@@ -493,12 +542,46 @@ export default function AdminShell({
                 </select>
               </label>
             ) : null}
+            {activeCityCode && operatingCities.length > 0 ? (
+              <label
+                className="admin-region-control"
+                style={{ display: "flex", alignItems: "center", gap: 8 }}
+              >
+                <span className="admin-region-label" style={{ fontSize: 13, fontWeight: 600 }}>
+                  Active City/State
+                </span>
+                <select
+                  aria-label="Active City/State"
+                  value={activeCityCode}
+                  onChange={(event) => void changeCity(event.target.value)}
+                  style={{
+                    border: "1px solid var(--color-border)",
+                    borderRadius: 8,
+                    background: "var(--color-panel)",
+                    padding: "8px 10px",
+                  }}
+                >
+                  {operatingCities.map((city) => (
+                    <option key={city.code} value={city.code}>
+                      {city.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
             <div
               id="admin-page-actions"
               className="admin-topbar-actions admin-page-action-slot"
             />
             <AdminActivityBell />
-            <AdminLogoutButton />
+            <AdminAccountMenu
+              admin={adminIdentity ?? { name: "Admin", email: "", profilePic: null }}
+              profileHref={
+                currentRegion
+                  ? `/${currentRegion}/admin/profile`
+                  : "/admin/profile"
+              }
+            />
           </div>
         </header>
         {children}

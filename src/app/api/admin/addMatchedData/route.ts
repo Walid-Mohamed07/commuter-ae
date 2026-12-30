@@ -1,13 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose, { Types } from "mongoose";
+import { Prisma } from "@prisma/client";
 import ExcelJS from "exceljs";
-import { connectDB } from "@/lib/db/mongoose";
-import { Availability } from "@/models/Availability";
-import { nextSequence } from "@/models/Counter";
-import { Driver } from "@/models/Driver";
-import { Trip } from "@/models/Trip";
-import { Ride } from "@/models/Ride";
-import { User } from "@/models/User";
+import { prisma, withTx } from "@/lib/db/prisma";
+import {
+  isValidEntityId,
+  newEntityId,
+  nextPublicNumber,
+} from "@/lib/db/ids";
+import { toMinor } from "@/lib/db/money";
+import { isRegionCode } from "@/lib/config/regions";
+import {
+  isTransientTxConflict,
+  mapTripToDto,
+  tripInclude,
+} from "@/lib/repositories/booking.repo";
 import { getDriverSummaryByUserNumber } from "@/lib/services/trips";
 import { createRide } from "@/lib/services/rideService";
 import {
@@ -248,7 +254,8 @@ function parseTripNumber(value: string): number | null {
 
 function normalizeRideType(value: string): "private" | "shared" {
   const normalized = normalizeLookupKey(value);
-  if (["private", "privatecar", "1"].includes(normalized)) return "private";
+  if (["private", "privatecar", "passengercar", "1"].includes(normalized))
+    return "private";
   return "shared";
 }
 
@@ -395,6 +402,7 @@ function buildStopLookup(sheet: ExcelJS.Worksheet) {
 
 type AvailabilityRecord = {
   _id: unknown;
+  regionCode?: string | null;
   date?: string;
   startTime?: string;
   endTime?: string;
@@ -464,6 +472,8 @@ function mapCarTypeToVehicle(carType: number | null): string {
       return "van_shared";
     case 4:
       return "microbus_shared";
+    case 5:
+      return "mini_bus";
     default:
       return "taxi_shared";
   }
@@ -480,40 +490,43 @@ function splitCommaRefs(raw: string): number[] {
 }
 
 async function getDriverBundleByUserId(userId: unknown) {
-  if (!userId) return { driverSummary: null, driverDoc: null };
-  const user = await User.findOne({ _id: userId })
-    .select("name phone profilePic")
-    .lean<{ name?: string; phone?: string; profilePic?: string }>();
-  const driver = await Driver.findOne({ userId })
-    .select(
-      "carBrand carModel carType modelYear vehicleColor carCapacity documents plateChar1 plateChar2 plateChar3 plateDigits",
-    )
-    .lean<{
-      carBrand?: string;
-      carModel?: string;
-      carType?: string;
-      modelYear?: number;
-      vehicleColor?: string;
-      carCapacity?: number;
-      documents?: { profilePic?: string; carImage?: string };
-      plateChar1?: string;
-      plateChar2?: string;
-      plateChar3?: string;
-      plateDigits?: string;
-    }>();
+  if (!isValidEntityId(userId)) return { driverSummary: null, driverDoc: null };
+  const [user, driver] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: { name: true, phone: true },
+    }),
+    prisma.driver.findUnique({
+      where: { userId },
+      select: {
+        carBrand: true,
+        carModel: true,
+        carType: true,
+        modelYear: true,
+        vehicleColor: true,
+        carCapacity: true,
+        docProfilePic: true,
+        docCarImage: true,
+        plateChar1: true,
+        plateChar2: true,
+        plateChar3: true,
+        plateDigits: true,
+      },
+    }),
+  ]);
   if (!user && !driver) return { driverSummary: null, driverDoc: null };
   return {
     driverSummary: {
       name: user?.name,
       phone: user?.phone,
-      profilePicture: user?.profilePic ?? driver?.documents?.profilePic,
-      carBrand: driver?.carBrand,
-      carModel: driver?.carModel,
-      carType: driver?.carType,
+      profilePicture: driver?.docProfilePic ?? undefined,
+      carBrand: driver?.carBrand ?? undefined,
+      carModel: driver?.carModel ?? undefined,
+      carType: driver?.carType ?? undefined,
       modelYear: driver?.modelYear ? String(driver.modelYear) : undefined,
-      vehicleColor: driver?.vehicleColor,
-      carCapacity: driver?.carCapacity,
-      carImage: driver?.documents?.carImage,
+      vehicleColor: driver?.vehicleColor ?? undefined,
+      carCapacity: driver?.carCapacity ?? undefined,
+      carImage: driver?.docCarImage ?? undefined,
     },
     driverDoc: driver ?? null,
   };
@@ -545,7 +558,10 @@ function rowMatchKey(row: ExcelJS.Row, indexes: Map<string, number>): string {
   return value ? String(parseTripNumber(value) ?? value).trim() : "";
 }
 
-function rowTripNumbers(row: ExcelJS.Row, indexes: Map<string, number>): number[] {
+function rowTripNumbers(
+  row: ExcelJS.Row,
+  indexes: Map<string, number>,
+): number[] {
   const values: number[] = [];
   for (const [header, column] of indexes) {
     const normalized = normalizeLookupKey(header);
@@ -570,24 +586,61 @@ function importedSummary(
   indexes: Map<string, number>,
 ): ImportedMatchSummary {
   const carType = parseNumber(
-    pickValue(row, indexes, ["Car_Type", "CarType", "Vehicle_Type", "VehicleType"]),
+    pickValue(row, indexes, [
+      "Car_Type",
+      "CarType",
+      "Vehicle_Type",
+      "VehicleType",
+    ]),
   );
-  const vehicleValue = pickValue(row, indexes, ["Vehicle", "VehicleType", "Vehicle_Type"]);
-  const vehicleType = vehicleValue && !/^\d+$/.test(vehicleValue.trim())
-    ? vehicleValue.trim()
-    : mapCarTypeToVehicle(carType);
-  const rideTypeValue = pickValue(row, indexes, ["Ride_Type", "RideType", "Type"]);
+  const vehicleValue = pickValue(row, indexes, [
+    "Vehicle",
+    "VehicleType",
+    "Vehicle_Type",
+  ]);
+  const vehicleType =
+    vehicleValue && !/^\d+$/.test(vehicleValue.trim())
+      ? vehicleValue.trim()
+      : mapCarTypeToVehicle(carType);
+  const rideTypeValue = pickValue(row, indexes, [
+    "Ride_Type",
+    "RideType",
+    "Type",
+  ]);
   const rideType = normalizeRideType(rideTypeValue || vehicleType);
-  const totalFees = parseNumber(
-    pickValue(row, indexes, ["Trip_Fees", "TripFees", "Total_Fees", "TotalFees", "Amount", "Price"]),
-  ) ?? 0;
-  const additionalFees = parseNumber(
-    pickValue(row, indexes, ["Additional_Fees", "AdditionalFees", "ExtraFees"]),
-  ) ?? 0;
+  const totalFees =
+    parseNumber(
+      pickValue(row, indexes, [
+        "Trip_Fees",
+        "TripFees",
+        "Total_Fees",
+        "TotalFees",
+        "Amount",
+        "Price",
+      ]),
+    ) ?? 0;
+  const additionalFees =
+    parseNumber(
+      pickValue(row, indexes, [
+        "Additional_Fees",
+        "AdditionalFees",
+        "ExtraFees",
+      ]),
+    ) ?? 0;
   return {
-    date: pickValue(row, indexes, ["Date", "Trip_Date", "Ride_Date", "Match_Date"]),
+    date: pickValue(row, indexes, [
+      "Date",
+      "Trip_Date",
+      "Ride_Date",
+      "Match_Date",
+    ]),
     startTime: normalizeTimeValue(
-      pickValue(row, indexes, ["Departure", "Depart", "StartTime", "PickupTime"]),
+      pickValue(row, indexes, [
+        "Departure",
+        "Depart",
+        "StartTime",
+        "PickupTime",
+      ]),
     ),
     endTime: normalizeTimeValue(
       pickValue(row, indexes, ["Arrival", "Arrive", "EndTime", "DropoffTime"]),
@@ -596,33 +649,66 @@ function importedSummary(
     rideType,
     totalCost: totalFees + additionalFees,
     additionalFees,
-    kmRate: parseNumber(pickValue(row, indexes, ["KmRate", "KMRate", "DistanceRate"])) ?? 0,
-    hrRate: parseNumber(pickValue(row, indexes, ["HrRate", "HRRate", "HourlyRate"])) ?? 0,
+    kmRate:
+      parseNumber(
+        pickValue(row, indexes, ["KmRate", "KMRate", "DistanceRate"]),
+      ) ?? 0,
+    hrRate:
+      parseNumber(
+        pickValue(row, indexes, ["HrRate", "HRRate", "HourlyRate"]),
+      ) ?? 0,
   };
 }
 
 async function importNewMatchWorkbook(workbook: ExcelJS.Workbook) {
-  const acceptSheet = getWorksheetByName(workbook, ["Match_Accept", "Match Accept"]);
-  const summarySheet = getWorksheetByName(workbook, ["Match_Summary", "Match Summary"]);
-  const detailsSheet = getWorksheetByName(workbook, ["Match_Details", "Match Details"]);
+  const acceptSheet = getWorksheetByName(workbook, [
+    "Match_Accept",
+    "Match Accept",
+  ]);
+  const summarySheet = getWorksheetByName(workbook, [
+    "Match_Summary",
+    "Match Summary",
+  ]);
+  const detailsSheet = getWorksheetByName(workbook, [
+    "Match_Details",
+    "Match Details",
+  ]);
   if (!acceptSheet || !summarySheet || !detailsSheet) return null;
 
-  const summaryHeader = findHeaderRow(summarySheet, ["Ride_ID", "Match_ID", "Ride_Number"]);
-  const detailsHeader = findHeaderRow(detailsSheet, ["Ride_ID", "Match_ID", "Stop"]);
+  const summaryHeader = findHeaderRow(summarySheet, [
+    "Ride_ID",
+    "Match_ID",
+    "Ride_Number",
+  ]);
+  const detailsHeader = findHeaderRow(detailsSheet, [
+    "Ride_ID",
+    "Match_ID",
+    "Stop",
+  ]);
   if (!summaryHeader || !detailsHeader) {
-    throw new Error("Match_Accept, Match_Summary, and Match_Details must contain match and stop headers.");
+    throw new Error(
+      "Match_Accept, Match_Summary, and Match_Details must contain match and stop headers.",
+    );
   }
 
   const summaries = new Map<string, ImportedMatchSummary>();
-  for (const row of getSheetRows(summarySheet).filter((item) => item.number > summaryHeader.row.number)) {
+  for (const row of getSheetRows(summarySheet).filter(
+    (item) => item.number > summaryHeader.row.number,
+  )) {
     const key = rowMatchKey(row, summaryHeader.indexes);
     if (key) summaries.set(key, importedSummary(row, summaryHeader.indexes));
   }
 
-  const acceptHeader = findHeaderRow(acceptSheet, ["Ride_ID", "Match_ID", "Trip_Number"]);
+  const acceptHeader = findHeaderRow(acceptSheet, [
+    "Ride_ID",
+    "Match_ID",
+    "Trip_Number",
+  ]);
   const acceptedTripsByKey = new Map<string, number[]>();
   if (acceptHeader) {
-    for (const row of getSheetRows(acceptSheet).filter((item) => item.number > acceptHeader.row.number)) {
+    for (const row of getSheetRows(acceptSheet).filter(
+      (item) => item.number > acceptHeader.row.number,
+    )) {
       const key = rowMatchKey(row, acceptHeader.indexes);
       if (!key) continue;
       acceptedTripsByKey.set(key, [
@@ -634,7 +720,9 @@ async function importNewMatchWorkbook(workbook: ExcelJS.Workbook) {
     }
   }
 
-  const detailRows = getSheetRows(detailsSheet).filter((item) => item.number > detailsHeader.row.number);
+  const detailRows = getSheetRows(detailsSheet).filter(
+    (item) => item.number > detailsHeader.row.number,
+  );
   const detailsByKey = new Map<string, ExcelJS.Row[]>();
   for (const row of detailRows) {
     const key = rowMatchKey(row, detailsHeader.indexes);
@@ -648,7 +736,8 @@ async function importNewMatchWorkbook(workbook: ExcelJS.Workbook) {
   detailsHeader.row.eachCell((cell, column) => {
     if (normalizeHeader(cell.value) === "stop") stopColumns.push(column);
   });
-  if (stopColumns.length === 0) throw new Error("Match_Details does not contain Stop columns.");
+  if (stopColumns.length === 0)
+    throw new Error("Match_Details does not contain Stop columns.");
 
   const stopLookup = buildStopLookup(
     getWorksheetByName(workbook, ["Stops", "Stop"]) ?? detailsSheet,
@@ -685,19 +774,32 @@ async function importNewMatchWorkbook(workbook: ExcelJS.Workbook) {
       for (const stopColumn of stopColumns) {
         const stopRaw = getCellText(row.getCell(stopColumn));
         if (!stopRaw || isNullValue(stopRaw)) continue;
-        const stopEntry = stopLookup.get(String(parseNumber(stopRaw) ?? stopRaw)) ??
+        const stopEntry =
+          stopLookup.get(String(parseNumber(stopRaw) ?? stopRaw)) ??
           stopLookup.get(normalizeLookupKey(stopRaw));
-        const boarding = splitCommaRefs(getCellText(row.getCell(stopColumn + 3)));
-        const alighting = splitCommaRefs(getCellText(row.getCell(stopColumn + 2)));
+        const boarding = splitCommaRefs(
+          getCellText(row.getCell(stopColumn + 3)),
+        );
+        const alighting = splitCommaRefs(
+          getCellText(row.getCell(stopColumn + 2)),
+        );
         boardingRefs.push(...boarding);
         alightingRefs.push(...alighting);
         route.push({
           point: stopEntry
-            ? { address: stopEntry.address || stopEntry.name || stopRaw, lat: stopEntry.lat, lng: stopEntry.lng }
+            ? {
+                address: stopEntry.address || stopEntry.name || stopRaw,
+                lat: stopEntry.lat,
+                lng: stopEntry.lng,
+              }
             : { address: stopRaw, lat: 0, lng: 0 },
           arrival: normalizeTimeValue(getCellText(row.getCell(stopColumn + 1))),
-          departure: normalizeTimeValue(getCellText(row.getCell(stopColumn + 5))),
-          waitingMinutes: parseWaitingMinutes(getCellText(row.getCell(stopColumn + 4))),
+          departure: normalizeTimeValue(
+            getCellText(row.getCell(stopColumn + 5)),
+          ),
+          waitingMinutes: parseWaitingMinutes(
+            getCellText(row.getCell(stopColumn + 4)),
+          ),
           boardingNumber: boarding.length,
           alightingNumber: alighting.length,
           boarding: [],
@@ -714,12 +816,23 @@ async function importNewMatchWorkbook(workbook: ExcelJS.Workbook) {
       ]),
     ];
     if (tripNumbers.length === 0) {
-      throw new Error(`Match ${matchKey} has no passenger trip references in Match_Details.`);
+      throw new Error(
+        `Match ${matchKey} has no passenger trip references in Match_Details.`,
+      );
     }
-    const trips = await Trip.find({ tripNumber: { $in: tripNumbers } }).lean();
-    const tripByNumber = new Map(trips.map((trip) => [Number(trip.tripNumber), trip]));
+    const tripRows = await prisma.trip.findMany({
+      where: { tripNumber: { in: tripNumbers } },
+      include: tripInclude,
+    });
+    const trips = tripRows.map(mapTripToDto);
+    const tripByNumber = new Map(
+      trips.map((trip) => [Number(trip.tripNumber), trip]),
+    );
     const missingTrip = tripNumbers.find((number) => !tripByNumber.has(number));
-    if (missingTrip != null) throw new Error(`Match ${matchKey} references unknown trip ${missingTrip}.`);
+    if (missingTrip != null)
+      throw new Error(
+        `Match ${matchKey} references unknown trip ${missingTrip}.`,
+      );
 
     const firstTrip = trips[0];
     const date = summary.date || firstTrip?.date;
@@ -735,7 +848,7 @@ async function importNewMatchWorkbook(workbook: ExcelJS.Workbook) {
     const passengers = tripNumbers.map((number) => {
       const trip = tripByNumber.get(number)!;
       return {
-        tripId: trip._id,
+        tripId: trip.id,
         userId: trip.userId,
         pickup: trip.pickup,
         dropoff: trip.dropoff,
@@ -747,6 +860,7 @@ async function importNewMatchWorkbook(workbook: ExcelJS.Workbook) {
           trip.extraPassengers ?? 0,
         ),
         tripCost: trip.priceEgp ?? 0,
+        priceEgp: trip.priceEgp ?? 0,
         seatNumbers: trip.seatNumbers ?? [],
       };
     });
@@ -778,11 +892,23 @@ async function importNewMatchWorkbook(workbook: ExcelJS.Workbook) {
       skippedGroups += 1;
       continue;
     }
-    await Ride.updateOne(
-      { _id: ride._id },
-      { $set: { totalCost: summary.totalCost || ride.totalCost, additionalFees: summary.additionalFees, kmRate: summary.kmRate, hrRate: summary.hrRate } },
+    const createdRideId = String(
+      (ride as { id?: unknown; _id?: unknown }).id ??
+        (ride as { _id?: unknown })._id,
     );
-    imported.push(String(ride._id));
+    const existingTotalCost = Number(
+      (ride as { totalCost?: unknown }).totalCost ?? 0,
+    );
+    await prisma.ride.update({
+      where: { id: createdRideId },
+      data: {
+        totalCostMinor: toMinor(summary.totalCost || existingTotalCost),
+        additionalFeesMinor: toMinor(summary.additionalFees),
+        kmRate: summary.kmRate,
+        hrRate: summary.hrRate,
+      },
+    });
+    imported.push(createdRideId);
   }
 
   return { imported, skippedGroups };
@@ -793,8 +919,6 @@ export async function POST(req: NextRequest) {
   if (!auth.authorized) return auth.response;
 
   try {
-    await connectDB();
-
     const formData = await req.formData();
     const file = formData.get("file");
     if (!(file instanceof File)) {
@@ -816,7 +940,8 @@ export async function POST(req: NextRequest) {
           updatedCount: newMatchImport.imported.length,
           skippedGroups: newMatchImport.skippedGroups,
           rideIds: newMatchImport.imported,
-          message: "Matched rides were imported; ineligible groups were skipped.",
+          message:
+            "Matched rides were imported; ineligible groups were skipped.",
         },
         {
           status:
@@ -900,12 +1025,10 @@ export async function POST(req: NextRequest) {
       const tripNumber = parseTripNumber(rideIdValue);
       if (tripNumber == null) continue;
 
-      const trip = await Trip.findOne({
-        $or: [{ tripNumber }, { tripNumber: String(tripNumber) }],
-      }).lean<{
-        _id: unknown;
-        tripNumber: number;
-      }>();
+      const trip = await prisma.trip.findUnique({
+        where: { tripNumber },
+        select: { id: true, tripNumber: true },
+      });
 
       const driverIdValue = pickValue(row, summaryIndexes, [
         "Driver_ID",
@@ -1117,10 +1240,10 @@ export async function POST(req: NextRequest) {
 
       summaryByTripNumber.set(String(tripNumber), rideSummary);
       if (trip) {
-        await Trip.collection.updateOne(
-          { $or: [{ tripNumber }, { tripNumber: String(tripNumber) }] },
-          { $set: { summary } },
-        );
+        await prisma.trip.update({
+          where: { id: trip.id },
+          data: { summary: summary as unknown as Prisma.InputJsonValue },
+        });
         updatedTripIds.push(String(trip.tripNumber));
       }
     }
@@ -1156,10 +1279,15 @@ export async function POST(req: NextRequest) {
           continue;
         }
 
-        const driverIdRaw =
-          (availability.driverId as { _id?: unknown } | null)?._id ??
+        const driverIdCandidate =
+          (availability.driverId as { _id?: unknown; id?: unknown } | null)
+            ?._id ??
+          (availability.driverId as { id?: unknown } | null)?.id ??
           (availability.driverId as unknown) ??
           null;
+        const driverIdRaw = isValidEntityId(driverIdCandidate)
+          ? driverIdCandidate
+          : null;
         const { driverSummary, driverDoc } =
           await getDriverBundleByUserId(driverIdRaw);
 
@@ -1175,6 +1303,7 @@ export async function POST(req: NextRequest) {
 
         type RoutePassenger = {
           tripId: unknown;
+          tripNumber: number;
           userId: unknown;
           pickup: { address: string; lat: number; lng: number };
           dropoff: { address: string; lat: number; lng: number };
@@ -1308,6 +1437,7 @@ export async function POST(req: NextRequest) {
                 : undefined;
           return {
             tripId: tripRecord._id,
+            tripNumber: tripRecord.tripNumber,
             userId: userIdRaw,
             pickup: {
               address: pickup.address ?? "",
@@ -1323,10 +1453,7 @@ export async function POST(req: NextRequest) {
             dropoffOrder: dropoffOrderByTrip.get(tripNumber) ?? 0,
             numberOfPassengers: getTripPassengerCount(
               String(summary.vehicleType ?? vehicleType),
-              Math.max(
-                1,
-                Number(tripRecord.numberOfPassengers ?? 1) || 1,
-              ),
+              Math.max(1, Number(tripRecord.numberOfPassengers ?? 1) || 1),
               Number(tripRecord.extraPassengers ?? 0) || 0,
             ),
             tripCost: Number(summary.totalFees ?? 0) || 0,
@@ -1371,17 +1498,23 @@ export async function POST(req: NextRequest) {
         const matchedTripIds = Array.from(
           new Set(
             route.flatMap((stop) => [
-              ...stop.boarding.map((passenger) => passenger.tripId),
-              ...stop.alighting.map((passenger) => passenger.tripId),
+              ...stop.boarding.map((passenger) =>
+                String(passenger.tripId ?? ""),
+              ),
+              ...stop.alighting.map((passenger) =>
+                String(passenger.tripId ?? ""),
+              ),
             ]),
           ),
-        ).filter(
-          (tripId): tripId is string | { toString(): string } =>
-            tripId != null && String(tripId).trim() !== "",
-        );
+        ).filter((tripId) => isValidEntityId(tripId));
         if (matchedTripIds.length === 0) continue;
+        const ridePassengersByTrip = new Map<string, RoutePassenger>();
+        for (const stop of route) {
+          for (const passenger of [...stop.boarding, ...stop.alighting]) {
+            ridePassengersByTrip.set(String(passenger.tripId), passenger);
+          }
+        }
 
-        const rideNumber = await nextSequence("rideNumber");
         const firstPoint = route[0]?.point;
         const lastPoint = route[route.length - 1]?.point;
         const summaryForRide = summaryByTripNumber.get(
@@ -1416,203 +1549,256 @@ export async function POST(req: NextRequest) {
           };
         };
 
-        const insertedRide = new Ride({
-          _id: new Types.ObjectId(),
-          rideNumber,
-          availabilityId: availability._id,
-          driverId: driverIdRaw,
-          assignedDriver: driverSummary
-            ? {
-                name: driverSummary.name,
-                phone: driverSummary.phone,
-                profilePic: driverSummary.profilePicture,
-                profilePicture: driverSummary.profilePicture,
-                carBrand: driverSummary.carBrand,
-                carModel: driverSummary.carModel,
-                carType: driverSummary.carType,
-                vehicleColor: driverSummary.vehicleColor,
-                carCapacity: driverSummary.carCapacity,
-                modelYear: driverSummary.modelYear,
-                carImage: driverSummary.carImage,
-                plate: [
-                  driverDoc?.plateChar1,
-                  driverDoc?.plateChar2,
-                  driverDoc?.plateChar3,
-                  driverDoc?.plateDigits,
-                ]
-                  .filter(Boolean)
-                  .join(" "),
-                plateChar1: driverDoc?.plateChar1,
-                plateChar2: driverDoc?.plateChar2,
-                plateChar3: driverDoc?.plateChar3,
-                plateDigits: driverDoc?.plateDigits,
-              }
-            : null,
-          date: availability.date ?? "",
-          rideType,
-          vehicleType,
-          route,
-          pickupStation: toStationShape(firstPoint),
-          dropoffStation: toStationShape(lastPoint),
-          startTime: availability.startTime ?? "00:00",
-          endTime: availability.endTime ?? "00:00",
-          passengers: [],
-          passengersCount: countRidePassengers([
-            ...passengerCountsByTrip.values(),
-          ]),
-          totalCost,
-          additionalFees,
-          kmRate,
-          hrRate,
-          status: "matched",
-        });
+        const rawAvailabilityId =
+          (availability as { id?: unknown; _id?: unknown }).id ??
+          availability._id;
+        const candidateAvailabilityId = isValidEntityId(rawAvailabilityId)
+          ? rawAvailabilityId
+          : null;
+        const regionCode = isRegionCode(availability.regionCode)
+          ? availability.regionCode
+          : null;
+        const assignedDriver = driverSummary
+          ? {
+              name: driverSummary.name,
+              phone: driverSummary.phone,
+              profilePic: driverSummary.profilePicture,
+              profilePicture: driverSummary.profilePicture,
+              carBrand: driverSummary.carBrand,
+              carModel: driverSummary.carModel,
+              carType: driverSummary.carType,
+              vehicleColor: driverSummary.vehicleColor,
+              carCapacity: driverSummary.carCapacity,
+              modelYear: driverSummary.modelYear,
+              carImage: driverSummary.carImage,
+              plate: [
+                driverDoc?.plateChar1,
+                driverDoc?.plateChar2,
+                driverDoc?.plateChar3,
+                driverDoc?.plateDigits,
+              ]
+                .filter(Boolean)
+                .join(" "),
+              plateChar1: driverDoc?.plateChar1,
+              plateChar2: driverDoc?.plateChar2,
+              plateChar3: driverDoc?.plateChar3,
+              plateDigits: driverDoc?.plateDigits,
+            }
+          : null;
+        const pickupStation = toStationShape(firstPoint);
+        const dropoffStation = toStationShape(lastPoint);
+        const validPassengers = [...ridePassengersByTrip.values()].filter(
+          (passenger) =>
+            isValidEntityId(String(passenger.tripId ?? "")) &&
+            isValidEntityId(String(passenger.userId ?? "")),
+        );
 
-        const claimSession = await mongoose.startSession();
         let claimConflict = false;
         try {
-          await claimSession.withTransaction(async () => {
+          await withTx(async (tx) => {
+            const rideId = newEntityId();
+            const rideNumber = await nextPublicNumber("ride", tx);
+            const existingAvail = candidateAvailabilityId
+              ? await tx.availability.findUnique({
+                  where: { id: candidateAvailabilityId },
+                  select: { id: true },
+                })
+              : null;
+
+            await tx.ride.create({
+              data: {
+                id: rideId,
+                rideNumber,
+                availabilityId: existingAvail?.id ?? null,
+                regionCode,
+                driverId: driverIdRaw,
+                assignedDriver: assignedDriver
+                  ? (assignedDriver as unknown as Prisma.InputJsonValue)
+                  : Prisma.DbNull,
+                date: availability.date ?? "",
+                rideType,
+                vehicleType,
+                pickupStation: pickupStation
+                  ? (pickupStation as unknown as Prisma.InputJsonValue)
+                  : undefined,
+                dropoffStation: dropoffStation
+                  ? (dropoffStation as unknown as Prisma.InputJsonValue)
+                  : undefined,
+                startTime: availability.startTime ?? "00:00",
+                endTime: availability.endTime ?? "00:00",
+                passengersCount: countRidePassengers([
+                  ...passengerCountsByTrip.values(),
+                ]),
+                passengerNumberSequence: validPassengers.length,
+                totalCostMinor: toMinor(totalCost),
+                additionalFeesMinor: toMinor(additionalFees),
+                kmRate,
+                hrRate,
+                status: "matched",
+                stops: {
+                  create: route.map((stop, idx) => ({
+                    idx,
+                    pointAddress: stop.point.address,
+                    pointLat: stop.point.lat,
+                    pointLng: stop.point.lng,
+                    arrival: stop.arrival,
+                    departure: stop.departure,
+                    waitingMinutes: stop.waitingMinutes,
+                    boardingNumber: stop.boardingNumber,
+                    alightingNumber: stop.alightingNumber,
+                    boarding: stop.boarding as unknown as Prisma.InputJsonValue,
+                    alighting:
+                      stop.alighting as unknown as Prisma.InputJsonValue,
+                  })),
+                },
+                passengers: {
+                  create: validPassengers.map((passenger, idx) => ({
+                    tripId: String(passenger.tripId),
+                    tripNumber: passenger.tripNumber,
+                    userId: String(passenger.userId),
+                    passengerNumber: idx + 1,
+                    pickupAddress: passenger.pickup.address,
+                    pickupLat: passenger.pickup.lat,
+                    pickupLng: passenger.pickup.lng,
+                    dropoffAddress: passenger.dropoff.address,
+                    dropoffLat: passenger.dropoff.lat,
+                    dropoffLng: passenger.dropoff.lng,
+                    pickupOrder: passenger.pickupOrder,
+                    dropoffOrder: passenger.dropoffOrder,
+                    numberOfPassengers: passenger.numberOfPassengers,
+                    tripCostMinor: toMinor(passenger.tripCost),
+                    seatNumbers:
+                      passenger.seatNumber != null
+                        ? [passenger.seatNumber]
+                        : [],
+                    status: "waiting",
+                  })),
+                },
+              },
+            });
+
             const claimedTripIds: string[] = [];
             for (const tripId of matchedTripIds) {
-              const claim = await Trip.updateOne(
-                {
-                  _id: tripId,
+              const claim = await tx.trip.updateMany({
+                where: {
+                  id: tripId,
                   status: "submitted",
                   paymentStatus: "paid",
                   rideId: null,
                 },
-                {
-                  $set: {
-                    rideId: insertedRide._id,
-                    status: "matched",
-                    driverId: driverIdRaw,
-                  },
+                data: {
+                  rideId,
+                  status: "matched",
+                  driverId: driverIdRaw,
                 },
-                { session: claimSession },
-              );
-              if (claim.modifiedCount === 1) {
-                claimedTripIds.push(String(tripId));
+              });
+              if (claim.count === 1) {
+                claimedTripIds.push(tripId);
               }
             }
-            const result = evaluateTripClaim(
-              matchedTripIds.map(String),
-              claimedTripIds,
-            );
+            const result = evaluateTripClaim(matchedTripIds, claimedTripIds);
             if (!result.ok) {
               throw new TripClaimConflictError(result.skippedCount);
             }
-            await insertedRide.save({ session: claimSession });
+
+            const tripDocs = await tx.trip.findMany({
+              where: { id: { in: matchedTripIds } },
+              select: {
+                id: true,
+                tripNumber: true,
+                summary: true,
+                details: true,
+              },
+            });
+
+            for (const tripDoc of tripDocs) {
+              const tripNumber = Number(tripDoc.tripNumber);
+              const importedSummaryForTrip =
+                summaryByTripNumber.get(String(tripDoc.tripNumber)) ??
+                summaryByTripNumber.get(String(tripNumber)) ??
+                {};
+              const matchedPassenger = route
+                .flatMap((stop) => [...stop.boarding, ...stop.alighting])
+                .find(
+                  (passenger) =>
+                    String(passenger.tripId) === String(tripDoc.id),
+                );
+              const existingSummary =
+                tripDoc.summary &&
+                typeof tripDoc.summary === "object" &&
+                !Array.isArray(tripDoc.summary)
+                  ? (tripDoc.summary as Record<string, unknown>)
+                  : {};
+              const existingDetails =
+                tripDoc.details &&
+                typeof tripDoc.details === "object" &&
+                !Array.isArray(tripDoc.details)
+                  ? (tripDoc.details as Record<string, unknown>)
+                  : {};
+
+              await tx.trip.update({
+                where: { id: tripDoc.id },
+                data: {
+                  rideId,
+                  status: "matched",
+                  driverId: driverIdRaw,
+                  assignedDriver: assignedDriver
+                    ? (assignedDriver as unknown as Prisma.InputJsonValue)
+                    : Prisma.DbNull,
+                  summary: {
+                    ...existingSummary,
+                    ...importedSummaryForTrip,
+                  } as unknown as Prisma.InputJsonValue,
+                  details: {
+                    ...existingDetails,
+                    rideId,
+                    rideNumber,
+                    availabilityId:
+                      existingAvail?.id ?? candidateAvailabilityId,
+                    tripNumber,
+                    date: availability.date ?? "",
+                    startTime: availability.startTime ?? "00:00",
+                    endTime: availability.endTime ?? "00:00",
+                    pickupOrder: matchedPassenger?.pickupOrder ?? 0,
+                    dropoffOrder: matchedPassenger?.dropoffOrder ?? 0,
+                    numberOfPassengers:
+                      matchedPassenger?.numberOfPassengers ?? 1,
+                    tripCost: matchedPassenger?.tripCost ?? 0,
+                    seatNumber: matchedPassenger?.seatNumber ?? null,
+                    route: route.map((stop) => ({
+                      point: stop.point,
+                      arrival: stop.arrival,
+                      departure: stop.departure,
+                      waitingMinutes: stop.waitingMinutes,
+                      boardingNumber: stop.boardingNumber,
+                      alightingNumber: stop.alightingNumber,
+                      boardingRefs: stop.boarding.map((p) => String(p.tripId)),
+                      alightingRefs: stop.alighting.map((p) =>
+                        String(p.tripId),
+                      ),
+                    })),
+                    matchedAt: new Date().toISOString(),
+                  } as unknown as Prisma.InputJsonValue,
+                },
+              });
+            }
           });
         } catch (error) {
           if (
             !(error instanceof TripClaimConflictError) &&
-            !isTripClaimTransactionConflict(error)
+            !isTripClaimTransactionConflict(error) &&
+            !isTransientTxConflict(error)
           ) {
             throw error;
           }
           claimConflict = true;
-        } finally {
-          await claimSession.endSession();
         }
         if (claimConflict) {
           skippedGroups += 1;
           continue;
         }
 
-        if (matchedTripIds.length > 0) {
-          const tripDocs = await Trip.find({ _id: { $in: matchedTripIds } })
-            .select("_id tripNumber summary details numberOfPassengers extraPassengers vehicleType")
-            .lean<
-              {
-                _id: unknown;
-                tripNumber: number | string;
-                numberOfPassengers?: number;
-                extraPassengers?: number;
-                vehicleType?: string;
-                summary?: Record<string, unknown>;
-                details?: Record<string, unknown>;
-              }[]
-            >();
-
-          const tripWrites = tripDocs.map((tripDoc) => {
-            const tripNumber = Number(tripDoc.tripNumber);
-            const importedSummary =
-              summaryByTripNumber.get(String(tripDoc.tripNumber)) ??
-              summaryByTripNumber.get(String(tripNumber)) ??
-              {};
-            const matchedPassenger = route
-              .flatMap((stop) => [...stop.boarding, ...stop.alighting])
-              .find(
-                (passenger) => String(passenger.tripId) === String(tripDoc._id),
-              );
-
-            return {
-              updateOne: {
-                filter: { _id: tripDoc._id },
-                update: {
-                  $set: {
-                    rideId: insertedRide._id,
-                    status: "matched",
-                    driverId: driverIdRaw,
-                    assignedDriver: insertedRide.assignedDriver,
-                    summary: {
-                      ...(typeof tripDoc.summary === "object" && tripDoc.summary
-                        ? tripDoc.summary
-                        : {}),
-                      ...((importedSummary as Record<string, unknown>) ?? {}),
-                    },
-                    details: {
-                      ...(typeof tripDoc.details === "object" && tripDoc.details
-                        ? tripDoc.details
-                        : {}),
-                      rideId: insertedRide._id,
-                      rideNumber: insertedRide.rideNumber,
-                      availabilityId: availability._id,
-                      tripNumber,
-                      date: availability.date ?? "",
-                      startTime: availability.startTime ?? "00:00",
-                      endTime: availability.endTime ?? "00:00",
-                      pickupOrder: matchedPassenger?.pickupOrder ?? 0,
-                      dropoffOrder: matchedPassenger?.dropoffOrder ?? 0,
-                      numberOfPassengers:
-                        matchedPassenger?.numberOfPassengers ?? 1,
-                      tripCost: matchedPassenger?.tripCost ?? 0,
-                      seatNumber: matchedPassenger?.seatNumber ?? null,
-                      route: route.map((stop) => ({
-                        point: stop.point,
-                        arrival: stop.arrival,
-                        departure: stop.departure,
-                        waitingMinutes: stop.waitingMinutes,
-                        boardingNumber: stop.boardingNumber,
-                        alightingNumber: stop.alightingNumber,
-                        boardingRefs: stop.boarding.map((p) => p.tripId),
-                        alightingRefs: stop.alighting.map((p) => p.tripId),
-                      })),
-                      matchedAt: new Date().toISOString(),
-                    },
-                  },
-                },
-              },
-            };
-          });
-
-          if (tripWrites.length > 0) {
-            await Trip.bulkWrite(tripWrites);
-          }
-        }
-
-        await Availability.updateOne(
-          { _id: availability._id },
-          {
-            $set: {
-              matched: true,
-              rideId: insertedRide._id,
-              status: "matched",
-            },
-          },
-        );
-
         updatedTripIds.push(String(availabilityNumber));
-
       }
     }
 
@@ -1624,8 +1810,7 @@ export async function POST(req: NextRequest) {
         tripIds: updatedTripIds,
       },
       {
-        status:
-          updatedTripIds.length === 0 && skippedGroups > 0 ? 409 : 200,
+        status: updatedTripIds.length === 0 && skippedGroups > 0 ? 409 : 200,
       },
     );
   } catch (error: unknown) {

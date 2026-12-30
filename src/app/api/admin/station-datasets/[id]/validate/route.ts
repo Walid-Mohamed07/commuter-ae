@@ -1,14 +1,12 @@
 import { createHash } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { Station } from "@/models/Station";
-import { StationDataset } from "@/models/StationDataset";
-import { StationAuditLog } from "@/models/StationAuditLog";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId, newEntityId } from "@/lib/db/ids";
 import { getStationDatasetSource } from "@/lib/storage/stationDatasetStorage";
 import { validateStationGeoJson } from "@/lib/stations/validateGeoJson";
 import { diffStationDataset } from "@/lib/stations/diffDataset";
+import type { Prisma } from "@prisma/client";
 
 export const runtime = "nodejs";
 
@@ -19,32 +17,36 @@ export async function POST(
   const auth = await adminAuth(
     undefined,
     req.nextUrl.searchParams.get("region"),
+    req.nextUrl.searchParams.get("cityCode"),
   );
   if (!auth.authorized) return auth.response;
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid dataset id." }, { status: 400 });
 
-  await connectDB();
-  const dataset = await StationDataset.findOneAndUpdate(
-    {
-      _id: id,
+  const claimed = await prisma.stationDataset.updateMany({
+    where: {
+      id,
       regionCode: auth.region.code,
-      status: { $in: ["UPLOADED", "VALID", "INVALID"] },
+      cityCode: auth.region.cityCode,
+      status: { in: ["UPLOADED", "VALID", "INVALID"] },
     },
-    { $set: { status: "VALIDATING" } },
-    { returnDocument: "after" },
-  ).lean();
-  if (!dataset)
+    data: { status: "VALIDATING" },
+  });
+  if (claimed.count !== 1)
     return NextResponse.json(
       { error: "Dataset cannot be validated." },
       { status: 409 },
     );
 
+  const dataset = await prisma.stationDataset.findUniqueOrThrow({
+    where: { id },
+  });
+
   try {
-    const source = await getStationDatasetSource(dataset.file.storageKey);
+    const source = await getStationDatasetSource(dataset.fileStorageKey);
     const checksum = createHash("sha256").update(source.bytes).digest("hex");
-    if (checksum !== dataset.file.checksumSha256)
+    if (checksum !== dataset.fileChecksumSha256)
       throw new Error("Dataset checksum mismatch.");
     let parsed: unknown;
     try {
@@ -53,39 +55,60 @@ export async function POST(
       parsed = null;
     }
     const validation = validateStationGeoJson(parsed, auth.region.code);
-    const active = await Station.find({
-      regionCode: auth.region.code,
-      active: true,
-    })
-      .select(
-        "objectId name direction zones description landmark stationType lat lng",
-      )
-      .lean();
+    const active = await prisma.station.findMany({
+      where: {
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        active: true,
+      },
+      select: {
+        objectId: true,
+        name: true,
+        direction: true,
+        zones: true,
+        description: true,
+        landmark: true,
+        stationType: true,
+        lat: true,
+        lng: true,
+      },
+    });
     const diff = diffStationDataset(validation.records, active);
     const status = validation.errors.length === 0 ? "VALID" : "INVALID";
-    await StationDataset.updateOne(
-      { _id: dataset._id, status: "VALIDATING" },
-      {
-        $set: {
-          status,
-          validatedAt: new Date(),
-          stationCount: validation.totalCount,
-          validCount: validation.validCount,
-          invalidCount: validation.invalidCount,
-          errors: validation.errors,
-          warnings: validation.warnings,
-          normalizedStations: validation.records,
-          ...diff,
-        },
+
+    await prisma.stationDataset.updateMany({
+      where: {
+        id: dataset.id,
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        status: "VALIDATING",
       },
-    );
-    await StationAuditLog.create({
-      action: "validate",
-      regionCode: auth.region.code,
-      datasetVersionId: dataset._id,
-      actorId: auth.userId,
-      metadata: { status, ...diff },
+      data: {
+        status,
+        validatedAt: new Date(),
+        stationCount: validation.totalCount,
+        validCount: validation.validCount,
+        invalidCount: validation.invalidCount,
+        errors: validation.errors as unknown as Prisma.InputJsonValue,
+        warnings: validation.warnings as unknown as Prisma.InputJsonValue,
+        normalizedStations:
+          validation.records as unknown as Prisma.InputJsonValue,
+        ...diff,
+      },
     });
+
+    await prisma.stationAuditLog.create({
+      data: {
+        id: newEntityId(),
+        action: "validate",
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        datasetVersionId: dataset.id,
+        actorId: auth.userId,
+        metadata: { status, ...diff },
+      },
+    });
+
     return NextResponse.json({
       status,
       ...validation,
@@ -93,30 +116,33 @@ export async function POST(
       records: undefined,
     });
   } catch (error) {
-    await StationDataset.updateOne(
-      { _id: dataset._id },
-      {
-        $set: {
-          status: "INVALID",
-          errors: [
-            {
-              field: "file",
-              code: "VALIDATION_FAILED",
-              message:
-                error instanceof Error ? error.message : "Validation failed.",
-            },
-          ],
-        },
+    await prisma.stationDataset.update({
+      where: { id: dataset.id },
+      data: {
+        status: "INVALID",
+        errors: [
+          {
+            field: "file",
+            code: "VALIDATION_FAILED",
+            message:
+              error instanceof Error ? error.message : "Validation failed.",
+          },
+        ],
       },
-    );
-    await StationAuditLog.create({
-      action: "failed",
-      regionCode: auth.region.code,
-      datasetVersionId: dataset._id,
-      actorId: auth.userId,
-      metadata: {
-        operation: "validate",
-        message: error instanceof Error ? error.message : "Validation failed.",
+    });
+    await prisma.stationAuditLog.create({
+      data: {
+        id: newEntityId(),
+        action: "failed",
+        regionCode: auth.region.code,
+        cityCode: auth.region.cityCode,
+        datasetVersionId: dataset.id,
+        actorId: auth.userId,
+        metadata: {
+          operation: "validate",
+          message:
+            error instanceof Error ? error.message : "Validation failed.",
+        },
       },
     });
     return NextResponse.json(

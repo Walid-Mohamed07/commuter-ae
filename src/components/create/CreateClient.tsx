@@ -38,7 +38,6 @@ const CreateMap = dynamic(() => import("./CreateMapOsm"), { ssr: false });
 const CreateMapGoogle = dynamic(() => import("./CreateMapGoogle"), {
   ssr: false,
 });
-import { earliestBookingDate } from "@/lib/time/bookingDates";
 import type { SavedAddress } from "@/types/shared";
 import { haversineKm } from "@/lib/geo/stations";
 import type { Station } from "@/lib/geo/stations";
@@ -52,6 +51,7 @@ import {
   DEFAULT_REGION,
   getMapConfig,
   type RegionCode,
+  type RegionConfig,
 } from "@/lib/config/regions";
 import type { MapSettings } from "@/lib/config/mapSettings";
 import { MapSearchProvider } from "@/lib/MapSearchContext";
@@ -61,6 +61,8 @@ interface Props {
   userName: string;
   userGender: "male" | "female" | null;
   region?: RegionCode;
+  cityCode: string;
+  mapConfig?: RegionConfig["map"];
   mapSettings: MapSettings;
   multiDayRequestsEnabled: boolean;
   onAddressSaved?: (saved: SavedAddress) => void;
@@ -122,15 +124,18 @@ export default function CreateClient({
   userName,
   userGender: initialUserGender,
   region = DEFAULT_REGION,
+  cityCode,
+  mapConfig: suppliedMapConfig,
   mapSettings,
   multiDayRequestsEnabled,
 }: Props) {
-  const mapConfig = getMapConfig(region);
+  const mapConfig = suppliedMapConfig ?? getMapConfig(region);
   const { pickup, dropoff } = useTripStore();
   const [mounted, setMounted] = useState(false);
-  const [selectedDates, setSelectedDates] = useState<string[]>([
-    earliestBookingDate(),
-  ]);
+  const [bookingDates, setBookingDates] = useState<string[]>([]);
+  const [bookingDatesLoading, setBookingDatesLoading] = useState(true);
+  const [bookingDatesLoadError, setBookingDatesLoadError] = useState(false);
+  const [selectedDates, setSelectedDates] = useState<string[]>([]);
   const [trips, setTrips] = useState<TripData[]>([]);
   const [existingTripsByDate, setExistingTripsByDate] = useState<
     Record<string, TripSpacingWindow[]>
@@ -150,6 +155,7 @@ export default function CreateClient({
     amountEgp: number;
     waitingList?: boolean;
     requestGroup?: boolean;
+    requiresPayment: boolean;
   } | null>(null);
   const [submitError, setSubmitError] = useState("");
   const [useWallet, setUseWallet] = useState(false);
@@ -205,6 +211,55 @@ export default function CreateClient({
   );
   const [genderSaving, setGenderSaving] = useState(false);
   const [genderSaveError, setGenderSaveError] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function loadBookingDates() {
+      try {
+        const response = await fetch("/api/trips/booking-window", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`Booking-window lookup failed with status ${response.status}`);
+        }
+
+        const payload: unknown = await response.json();
+        if (
+          !payload ||
+          typeof payload !== "object" ||
+          !("data" in payload) ||
+          !payload.data ||
+          typeof payload.data !== "object" ||
+          !("dates" in payload.data) ||
+          !Array.isArray(payload.data.dates) ||
+          payload.data.dates.length !== 7 ||
+          !payload.data.dates.every((date) => typeof date === "string")
+        ) {
+          throw new Error("Booking-window response was invalid");
+        }
+
+        const dates = payload.data.dates;
+        if (controller.signal.aborted) return;
+        setBookingDates(dates);
+        setSelectedDates((current) =>
+          current.length === 0
+            ? [dates[0]]
+            : current.filter((date) => dates.includes(date)),
+        );
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        console.error("Failed to load available booking dates:", error);
+        setBookingDatesLoadError(true);
+      } finally {
+        if (!controller.signal.aborted) setBookingDatesLoading(false);
+      }
+    }
+
+    void loadBookingDates();
+    return () => controller.abort();
+  }, []);
 
   async function saveUserGender(gender: "male" | "female") {
     setGenderSaving(true);
@@ -285,15 +340,18 @@ export default function CreateClient({
 
   // Load wallet balance, saved addresses, and transit stations
   useEffect(() => {
-    fetch(`/api/stations?region=${encodeURIComponent(region)}`, {
+    fetch(
+      `/api/stations?region=${encodeURIComponent(region)}&cityCode=${encodeURIComponent(cityCode)}`,
+      {
       cache: "no-store",
-    })
+      },
+    )
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.stations) setStations(d.stations as Station[]);
       })
       .catch(() => {});
-  }, [region]);
+  }, [region, cityCode]);
 
   useEffect(() => {
     (async () => {
@@ -328,9 +386,12 @@ export default function CreateClient({
 
   // Vehicles — DB-hydrated (mobile-parity source of truth); falls back to static config on failure
   useEffect(() => {
-    fetch(`/api/vehicles?region=${encodeURIComponent(region)}`, {
+    fetch(
+      `/api/vehicles?region=${encodeURIComponent(region)}&cityCode=${encodeURIComponent(cityCode)}`,
+      {
       cache: "no-store",
-    })
+      },
+    )
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!Array.isArray(d?.vehicles)) return;
@@ -343,7 +404,7 @@ export default function CreateClient({
         setVehiclesMap(map);
       })
       .catch(() => {});
-  }, [region]);
+  }, [region, cityCode]);
 
   const handleMapPick = useCallback(
     (point: TripPoint) => {
@@ -439,7 +500,7 @@ export default function CreateClient({
         vehiclesMap?.[trip.vehicleType] ?? VEHICLES[trip.vehicleType];
       const singleTripPrice =
         vehicle.ride === "private"
-          ? (trip.priceEgp ?? 0)
+          ? 0
           : computeTripPriceEgp({
               distanceKm: trip.distanceKm ?? undefined,
               vehicleType: trip.vehicleType,
@@ -453,8 +514,8 @@ export default function CreateClient({
 
   const getTripPriceForSubmission = useCallback(
     (trip: TripData) =>
-      priceForSelectedDates(getSingleTripPrice(trip), selectedDates),
-    [getSingleTripPrice, selectedDates],
+      priceForSelectedDates(getSingleTripPrice(trip), selectedDates, bookingDates),
+    [bookingDates, getSingleTripPrice, selectedDates],
   );
 
   async function createBooking() {
@@ -466,6 +527,7 @@ export default function CreateClient({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          cityCode,
           date: selectedDates[0],
           dates: selectedDates,
           note: bookingNote,
@@ -578,6 +640,7 @@ export default function CreateClient({
         amountEgp: data.amountEgp,
         waitingList: data.waitlist === true || data.waitingList === true,
         requestGroup: isRequestGroup,
+        requiresPayment: data.requiresPayment !== false,
       };
       setCreatedBooking(booking);
       return booking;
@@ -590,16 +653,21 @@ export default function CreateClient({
   }
 
   async function handleConfirmRequest() {
-    setShowPreview(false);
     const hasSharedRide = trips.some((trip) => {
       const vehicle =
         vehiclesMap?.[trip.vehicleType] ?? VEHICLES[trip.vehicleType];
       return vehicle?.ride === "shared";
     });
     if (hasSharedRide && sharedRideWaitingListEnabled) {
+      setShowPreview(false);
       setShowRequestModal(true);
       return;
     }
+    if (!hasSharedRide) {
+      await handleSubmit();
+      return;
+    }
+    setShowPreview(false);
     if (grandTotalEgp === 0) setUseWallet(true);
     setShowPaymentModal(true);
   }
@@ -616,6 +684,10 @@ export default function CreateClient({
       setRequestSentTripId(booking.representativeTripId);
       return;
     }
+    if (!booking.requiresPayment) {
+      window.location.assign(`/my-trips/${booking.representativeTripId}`);
+      return;
+    }
     if (grandTotalEgp === 0) setUseWallet(true);
     setShowPaymentModal(true);
   }
@@ -623,6 +695,7 @@ export default function CreateClient({
   async function handleSubmit() {
     const booking = createdBooking ?? (await createBooking());
     if (!booking) return;
+    setShowPreview(false);
     if (booking.requestGroup) {
       window.location.assign("/my-trips");
       return;
@@ -630,6 +703,11 @@ export default function CreateClient({
     if (booking.waitingList) {
       setShowPaymentModal(false);
       setRequestSentTripId(booking.representativeTripId);
+      return;
+    }
+    if (!booking.requiresPayment) {
+      setShowPaymentModal(false);
+      window.location.assign(`/my-trips/${booking.representativeTripId}`);
       return;
     }
     setSubmitting(true);
@@ -939,7 +1017,9 @@ export default function CreateClient({
       if (!trip.dropoff) return t("create.validate_dropoff_required", { n });
       const vehicle =
         vehiclesMap?.[trip.vehicleType] ?? VEHICLES[trip.vehicleType];
-      const vehicleCapacity = getVehiclePassengerCapacity(trip.vehicleType);
+      const vehicleCapacity =
+        vehiclesMap?.[trip.vehicleType]?.capacity ??
+        getVehiclePassengerCapacity(trip.vehicleType);
       const isPrivate = vehicle.ride === "private";
       if (
         !Number.isInteger(trip.numberOfPassengers) ||
@@ -950,7 +1030,9 @@ export default function CreateClient({
             trip.vehicleType,
             trip.numberOfPassengers,
             trip.extraPassengers,
+            vehicle.ride,
           ),
+          vehicleCapacity,
         )
       ) {
         return t("create.validate_passenger_count", {
@@ -1075,7 +1157,7 @@ export default function CreateClient({
   const baseInstancePrices = trips.flatMap((trip) => {
     const singleTripPrice = getSingleTripPrice(trip);
     return selectedDates.map((date) =>
-      priceForSelectedDate(singleTripPrice, date, selectedDates),
+      priceForSelectedDate(singleTripPrice, date, selectedDates, bookingDates),
     );
   });
   const baseGrandTotalEgp = baseInstancePrices.reduce(
@@ -1248,6 +1330,9 @@ export default function CreateClient({
                     <DatePicker
                       value={selectedDates}
                       onChange={setSelectedDates}
+                      days={bookingDates}
+                      loading={bookingDatesLoading}
+                      loadError={bookingDatesLoadError}
                       singleSelect={!multiDayRequestsEnabled}
                     />
                   </div>
@@ -1338,6 +1423,7 @@ export default function CreateClient({
                       index={i}
                       canRemove={trips.length > 1}
                       regionCode={region}
+                      cityCode={cityCode}
                       mapSettings={mapSettings}
                       onChange={(updated) => updateTrip(trip.id, updated)}
                       onRemove={() => removeTrip(trip.id)}
@@ -2402,6 +2488,18 @@ export default function CreateClient({
                   </span>
                 </label>
 
+                {submitError && (
+                  <p
+                    role="alert"
+                    style={{
+                      fontSize: 13,
+                      color: "#e74c3c",
+                      margin: "0 0 12px",
+                    }}
+                  >
+                    {submitError}
+                  </p>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleConfirmRequest()}

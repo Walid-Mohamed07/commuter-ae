@@ -1,6 +1,7 @@
-import { connectDB } from "@/lib/db/mongoose";
-import { Notification } from "@/models/Notification";
+import { prisma } from "@/lib/db/prisma";
+import { newEntityId } from "@/lib/db/ids";
 import { sendPushPayloadToUser } from "@/lib/notifications/webPush";
+import type { Prisma } from "@prisma/client";
 
 export interface CreateNotificationPayload {
   userId: string;
@@ -15,55 +16,77 @@ export interface CreateNotificationPayload {
 export async function createNotification(payload: CreateNotificationPayload) {
   if (!payload?.userId) return null;
 
-  await connectDB();
-  const doc = await Notification.create({
-    userId: payload.userId,
-    type: payload.type,
-    title: payload.title,
-    body: payload.body,
-    titleAr: payload.titleAr ?? "",
-    bodyAr: payload.bodyAr ?? "",
-    data: payload.data ?? {},
-  });
+  try {
+    const dataObj = payload.data ?? {};
+    const doc = await prisma.notification.create({
+      data: {
+        id: newEntityId(),
+        userId: String(payload.userId),
+        type: payload.type,
+        title: payload.title,
+        body: payload.body,
+        titleAr: payload.titleAr ?? "",
+        bodyAr: payload.bodyAr ?? "",
+        data: dataObj as Prisma.InputJsonValue,
+      },
+    });
 
-  await sendPushPayloadToUser(String(doc.userId), {
-    id: String(doc._id),
-    title: doc.title,
-    body: doc.body,
-    titleAr: doc.titleAr ?? "",
-    bodyAr: doc.bodyAr ?? "",
-    data: doc.data ?? {},
-    url:
-      typeof doc.data?.linkUrl === "string"
-        ? doc.data.linkUrl
-        : "/user/notifications",
-  });
+    try {
+      await sendPushPayloadToUser(doc.userId, {
+        id: doc.id,
+        title: doc.title,
+        body: doc.body,
+        titleAr: doc.titleAr ?? "",
+        bodyAr: doc.bodyAr ?? "",
+        data: dataObj,
+        url:
+          typeof dataObj.linkUrl === "string"
+            ? dataObj.linkUrl
+            : "/user/notifications",
+      });
+    } catch (pushError) {
+      console.error(
+        "Notification push failed; record was still created:",
+        pushError,
+      );
+    }
 
-  return {
-    id: String(doc._id),
-    type: doc.type,
-    title: doc.title,
-    body: doc.body,
-    data: doc.data ?? {},
-    isRead: Boolean(doc.isRead),
-    createdAt: doc.createdAt?.toISOString?.() ?? new Date().toISOString(),
-  };
+    return {
+      _id: doc.id,
+      id: doc.id,
+      type: doc.type,
+      title: doc.title,
+      body: doc.body,
+      data: dataObj,
+      isRead: Boolean(doc.isRead),
+      createdAt: doc.createdAt.toISOString(),
+    };
+  } catch (error) {
+    console.error("Could not create notification:", error);
+    return null;
+  }
 }
 
-export async function createNotifications(payloads: CreateNotificationPayload[]) {
+export async function createNotifications(
+  payloads: CreateNotificationPayload[],
+) {
   if (payloads.length === 0) return [];
 
-  await connectDB();
-  const docs = await Notification.insertMany(
-    payloads.map((payload) => ({
-      userId: payload.userId,
+  try {
+    const rows = payloads.map((payload) => ({
+      id: newEntityId(),
+      userId: String(payload.userId),
       type: payload.type,
       title: payload.title,
       body: payload.body,
       titleAr: payload.titleAr ?? "",
       bodyAr: payload.bodyAr ?? "",
-      data: payload.data ?? {},
-    })),
-  );
-  return docs;
+      data: (payload.data ?? {}) as Prisma.InputJsonValue,
+    }));
+    await prisma.notification.createMany({ data: rows });
+    return rows.map((r) => ({ ...r, _id: r.id, isRead: false }));
+  } catch (error) {
+    console.error("Could not create notifications:", error);
+    return [];
+  }
 }

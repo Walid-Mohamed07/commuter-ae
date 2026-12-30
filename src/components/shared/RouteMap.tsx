@@ -21,6 +21,10 @@ interface Props {
   stations?: LatLng[];
   stationIconsOnly?: boolean;
   routeCoordinates?: LatLng[]; // Pre-computed route (skips directions API)
+  driverLocation?: LatLng & {
+    heading?: number | null;
+    stale?: boolean;
+  };
 }
 
 const ROUTE_COLOR = MAP_COLORS.route;
@@ -104,18 +108,29 @@ export default function RouteMap({
   stations,
   stationIconsOnly = false,
   routeCoordinates,
+  driverLocation,
 }: Props) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<LeafletMap | null>(null);
+  const driverMarkerRef = useRef<import("leaflet").Marker | null>(null);
   const layersRef = useRef<LayerGroup | null>(null);
   const leafletModuleRef = useRef<typeof import("leaflet") | null>(null);
   const boundsRef = useRef<import("leaflet").LatLngBounds | null>(null);
+  const driverLocationRef = useRef<LatLng | null>(null);
+  const userInteractedRef = useRef(false);
+  const includedInitialDriverRef = useRef(false);
   const [leafletReady, setLeafletReady] = useState(false);
   const [pathCoords, setPathCoords] = useState<LatLng[] | null>(null);
   const ok = valid(pickup) && valid(dropoff);
 
   const normalizedStops = useMemo(() => (stops ?? []).filter(valid), [stops]);
   const normalizedStations = useMemo(() => (stations ?? []).filter(valid), [stations]);
+
+  useEffect(() => {
+    driverLocationRef.current = valid(driverLocation)
+      ? { lat: driverLocation.lat, lng: driverLocation.lng }
+      : null;
+  }, [driverLocation]);
 
   useEffect(() => {
     if (!ok) {
@@ -177,7 +192,11 @@ export default function RouteMap({
       disposed = true;
       layersRef.current?.clearLayers();
       layersRef.current = null;
+      driverMarkerRef.current?.remove();
+      driverMarkerRef.current = null;
       boundsRef.current = null;
+      userInteractedRef.current = false;
+      includedInitialDriverRef.current = false;
       leafletModuleRef.current = null;
       mapRef.current?.remove();
       mapRef.current = null;
@@ -187,12 +206,47 @@ export default function RouteMap({
 
   useEffect(() => {
     const map = mapRef.current;
+    if (!leafletReady || !map) return;
+    const container = map.getContainer();
+    const markUserInteraction = (event: Event) => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest(".leaflet-control-recenter")
+      ) {
+        return;
+      }
+      userInteractedRef.current = true;
+    };
+    container.addEventListener("pointerdown", markUserInteraction, true);
+    container.addEventListener("wheel", markUserInteraction, {
+      capture: true,
+      passive: true,
+    });
+    container.addEventListener("keydown", markUserInteraction, true);
+    return () => {
+      container.removeEventListener("pointerdown", markUserInteraction, true);
+      container.removeEventListener("wheel", markUserInteraction, true);
+      container.removeEventListener("keydown", markUserInteraction, true);
+    };
+  }, [leafletReady]);
+
+  useEffect(() => {
+    const map = mapRef.current;
     const L = leafletModuleRef.current;
     if (!leafletReady || !map || !L) return;
 
     const recenter = () => {
-      const bounds = boundsRef.current;
-      if (bounds?.isValid()) {
+      const currentBounds = boundsRef.current;
+      if (currentBounds?.isValid()) {
+        const bounds = L.latLngBounds(
+          currentBounds.getSouthWest(),
+          currentBounds.getNorthEast(),
+        );
+        const driverPosition = driverLocationRef.current;
+        if (driverPosition) {
+          bounds.extend([driverPosition.lat, driverPosition.lng]);
+        }
         map.fitBounds(bounds, { padding: [36, 36] });
       } else {
         map.fitWorld({ padding: [36, 36] });
@@ -320,13 +374,71 @@ export default function RouteMap({
       normalizedStations.forEach((point) => bounds.extend([point.lat, point.lng]));
       routePoints.forEach((point) => bounds.extend(point));
       boundsRef.current = bounds;
-      map.fitBounds(bounds, { padding: [36, 36] });
+      if (!userInteractedRef.current) {
+        const boundsToFit = L.latLngBounds(
+          bounds.getSouthWest(),
+          bounds.getNorthEast(),
+        );
+        const driverPosition = driverLocationRef.current;
+        if (driverPosition) {
+          boundsToFit.extend([driverPosition.lat, driverPosition.lng]);
+          includedInitialDriverRef.current = true;
+        }
+        map.fitBounds(boundsToFit, { padding: [36, 36] });
+      }
     });
 
     return () => {
       disposed = true;
     };
   }, [dropoff, normalizedStations, normalizedStops, ok, pathCoords, pickup, stationIconsOnly]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!leafletReady || !map || !valid(driverLocation)) {
+      driverMarkerRef.current?.remove();
+      driverMarkerRef.current = null;
+      return;
+    }
+
+    const L = leafletModuleRef.current;
+    if (!L) return;
+    const heading =
+      typeof driverLocation.heading === "number" &&
+      Number.isFinite(driverLocation.heading)
+        ? driverLocation.heading
+        : 0;
+    const icon = L.divIcon({
+      className: "",
+      html: `<span style="display:grid;place-items:center;width:30px;height:30px;border:3px solid #fff;border-radius:50%;background:${driverLocation.stale ? "#647575" : "#F5A623"};color:#0B1E3D;font-size:15px;font-weight:900;box-shadow:0 2px 8px rgba(11,30,61,.35);transform:rotate(${heading}deg)">▲</span>`,
+      iconSize: [36, 36],
+      iconAnchor: [18, 18],
+    });
+
+    if (!driverMarkerRef.current) {
+      driverMarkerRef.current = L.marker(
+        [driverLocation.lat, driverLocation.lng],
+        { icon, keyboard: false, zIndexOffset: 1_000 },
+      ).addTo(map);
+    } else {
+      driverMarkerRef.current
+        .setLatLng([driverLocation.lat, driverLocation.lng])
+        .setIcon(icon);
+    }
+    if (
+      !includedInitialDriverRef.current &&
+      !userInteractedRef.current &&
+      boundsRef.current
+    ) {
+      const bounds = L.latLngBounds(
+        boundsRef.current.getSouthWest(),
+        boundsRef.current.getNorthEast(),
+      );
+      bounds.extend([driverLocation.lat, driverLocation.lng]);
+      map.fitBounds(bounds, { padding: [36, 36] });
+      includedInitialDriverRef.current = true;
+    }
+  }, [driverLocation, leafletReady]);
 
   if (!ok) {
     return <Placeholder height={height} rounded={rounded} />;

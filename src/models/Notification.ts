@@ -7,6 +7,7 @@ const NOTIFICATION_TYPES = [
   "request_created",
   "trip_submitted",
   "driver_assigned",
+  "ride_assigned",
   "trip_completed",
   "trip_chat_message",
   "trip_refund_update",
@@ -25,6 +26,9 @@ const NOTIFICATION_TYPES = [
   "ride_incident",
   "ride_incident_resolution",
   "no_show_trip",
+  "driver_en_route",
+  "trip_active",
+  "pickup_eta_15m",
 ] as const;
 
 const NotificationSchema = new Schema(

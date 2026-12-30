@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { Types } from "mongoose";
 import { adminAuth } from "@/lib/middleware/adminAuth";
-import { connectDB } from "@/lib/db/mongoose";
-import { StationDataset } from "@/models/StationDataset";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import { mapStationDatasetToDto } from "@/lib/repositories/catalog.repo";
 
 export async function GET(
   req: NextRequest,
@@ -11,17 +11,22 @@ export async function GET(
   const auth = await adminAuth(
     undefined,
     req.nextUrl.searchParams.get("region"),
+    req.nextUrl.searchParams.get("cityCode"),
   );
   if (!auth.authorized) return auth.response;
   const { id } = await params;
-  if (!Types.ObjectId.isValid(id))
+  if (!isValidEntityId(id))
     return NextResponse.json({ error: "Invalid dataset id." }, { status: 400 });
-  await connectDB();
-  const dataset = await StationDataset.findOne({
-    _id: id,
-    regionCode: auth.region.code,
-  }).lean();
+
+  const dataset = await prisma.stationDataset.findFirst({
+    where: {
+      id,
+      regionCode: auth.region.code,
+      cityCode: auth.region.cityCode,
+    },
+  });
   if (!dataset)
     return NextResponse.json({ error: "Dataset not found." }, { status: 404 });
-  return NextResponse.json({ dataset });
+
+  return NextResponse.json({ dataset: mapStationDatasetToDto(dataset) });
 }

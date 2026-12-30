@@ -1,10 +1,23 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectDB } from "@/lib/db/mongoose";
-import { User } from "@/models/User";
-import { Driver } from "@/models/Driver";
+import { prisma } from "@/lib/db/prisma";
+import { isValidEntityId } from "@/lib/db/ids";
+import {
+  buildDriverPrismaUpdate,
+  findDriverByUserId,
+  mapDriverToDto,
+  type DriverUpdatePatch,
+} from "@/lib/repositories/user.repo";
 import { getSession } from "@/lib/auth/session";
-import { carTypeToCapacity, type CarType } from "@/lib/config/driver";
-import { isRegionKey, normalizeRegion } from "@/lib/config/regions";
+import { carTypeToCapacity, normalizeCarType } from "@/lib/config/driver";
+import {
+  isRegionCode,
+  isRegionKey,
+  normalizeRegion,
+} from "@/lib/config/regions";
+import {
+  capitalCityCode,
+  isOperatingCityInRegion,
+} from "@/lib/regions/cities";
 import { getProfile } from "@/lib/services/profile";
 import {
   normalizePlainText,
@@ -12,6 +25,7 @@ import {
 } from "@/lib/security/request";
 import { notifyAdminsDriverUpdate } from "@/lib/services/driverNotification";
 import { normalizeCarColor } from "@/lib/carColors";
+import type { Prisma } from "@prisma/client";
 
 export async function GET() {
   const session = await getSession();
@@ -30,17 +44,38 @@ export async function PATCH(req: NextRequest) {
   if (invalidRequest) return invalidRequest;
 
   const session = await getSession();
-  if (!session)
+  if (!session || !isValidEntityId(session.userId))
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   try {
     const body = await req.json();
-    const { name, phone, profilePic, region, gender: passengerGender } = body;
+    const {
+      name,
+      phone,
+      profilePic,
+      region,
+      regionCode,
+      cityCode,
+      gender: passengerGender,
+    } = body;
     const safeName = normalizePlainText(name, { maxLength: 100 });
     if (!safeName)
       return NextResponse.json({ error: "Name is required." }, { status: 400 });
 
-    const userUpdate: Record<string, unknown> = { name: safeName };
+    const currentUser = await prisma.user.findUnique({
+      where: { id: session.userId },
+      select: {
+        id: true,
+        phone: true,
+        defaultRegionCode: true,
+        region: true,
+        defaultCityCode: true,
+      },
+    });
+    if (!currentUser)
+      return NextResponse.json({ error: "User not found." }, { status: 404 });
+
+    const userUpdate: Prisma.UserUpdateInput = { name: safeName };
     if (passengerGender !== undefined) {
       if (passengerGender !== "male" && passengerGender !== "female") {
         return NextResponse.json({ error: "Invalid gender." }, { status: 400 });
@@ -53,53 +88,100 @@ export async function PATCH(req: NextRequest) {
       }
       userUpdate.region = normalizeRegion(region);
     }
+    if (
+      regionCode !== undefined ||
+      cityCode !== undefined ||
+      region !== undefined
+    ) {
+      const selectedRegion =
+        regionCode !== undefined
+          ? isRegionCode(regionCode)
+            ? regionCode
+            : null
+          : region !== undefined && isRegionKey(region)
+            ? normalizeRegion(region)
+            : isRegionKey(currentUser.defaultRegionCode)
+              ? normalizeRegion(currentUser.defaultRegionCode)
+              : currentUser.region && isRegionKey(currentUser.region)
+                ? normalizeRegion(currentUser.region)
+                : null;
+      if (!selectedRegion) {
+        return NextResponse.json(
+          { error: "Choose a valid Region." },
+          { status: 400 },
+        );
+      }
+      const selectedCity =
+        typeof cityCode === "string" && cityCode.trim()
+          ? cityCode.trim().toLowerCase()
+          : isRegionKey(currentUser.defaultRegionCode) &&
+              selectedRegion === normalizeRegion(currentUser.defaultRegionCode)
+            ? (currentUser.defaultCityCode ?? capitalCityCode(selectedRegion))
+            : capitalCityCode(selectedRegion);
+      if (!(await isOperatingCityInRegion(selectedRegion, selectedCity))) {
+        return NextResponse.json(
+          { error: "Choose an active City/State within the selected Region." },
+          { status: 400 },
+        );
+      }
+      userUpdate.defaultRegionCode = selectedRegion;
+      userUpdate.defaultCityCode = selectedCity;
+      userUpdate.region = selectedRegion;
+    }
     if (phone !== undefined) {
       const trimmed = typeof phone === "string" ? phone.trim() : "";
-      // Allow empty phone or valid format; only validate if non-empty.
       if (trimmed && !/^\+20\d{10}$/.test(trimmed)) {
         return NextResponse.json(
           { error: "Phone must be +20 followed by 10 digits." },
           { status: 400 },
         );
       }
-      // Only update phone if explicitly provided and non-empty.
-      if (trimmed) userUpdate.phone = trimmed;
+      if (trimmed) {
+        userUpdate.phone = trimmed;
+        if (currentUser.phone !== trimmed) {
+          userUpdate.phoneVerifiedAt = null;
+        }
+      }
     }
-    // Save profilePic even if phone validation is skipped.
     if (
       typeof profilePic === "string" &&
-      /^\/assets\/uploads\/[A-Za-z0-9/_-]+\.[A-Za-z0-9]+$/.test(profilePic) &&
+      /^\/(?:api\/upload\/[A-Za-z0-9-]+|assets\/uploads\/[A-Za-z0-9/_-]+)\.[A-Za-z0-9]+$/.test(
+        profilePic,
+      ) &&
       profilePic.length <= 300
     ) {
       userUpdate.profilePic = profilePic;
     }
 
-    await connectDB();
+    const updatedUser = await prisma.user.update({
+      where: { id: session.userId },
+      data: userUpdate,
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        phone: true,
+        role: true,
+        profilePic: true,
+        region: true,
+        defaultRegionCode: true,
+        defaultCityCode: true,
+      },
+    });
 
-    if (region === undefined) {
-      await User.collection.updateMany(
-        { region: { $exists: false } },
-        { $set: { region: null } },
-      );
-    }
+    const userPayload = {
+      _id: updatedUser.id,
+      name: updatedUser.name,
+      email: updatedUser.email,
+      phone: updatedUser.phone,
+      role: updatedUser.role,
+      profilePic: updatedUser.profilePic,
+      region: updatedUser.region,
+      defaultRegionCode: updatedUser.defaultRegionCode,
+      defaultCityCode: updatedUser.defaultCityCode,
+    };
 
-    if (typeof userUpdate.phone === "string") {
-      const currentUser = await User.findById(session.userId)
-        .select("phone")
-        .lean();
-      if (currentUser?.phone !== userUpdate.phone)
-        userUpdate.phoneVerifiedAt = null;
-    }
-
-    const user = await User.findByIdAndUpdate(session.userId, userUpdate, {
-      returnDocument: "after",
-      select: "name email phone role profilePic region",
-    }).lean();
-
-    if (!user)
-      return NextResponse.json({ error: "User not found." }, { status: 404 });
-
-    if (session.role !== "driver") return NextResponse.json(user);
+    if (session.role !== "driver") return NextResponse.json(userPayload);
 
     const {
       gender,
@@ -116,12 +198,12 @@ export async function PATCH(req: NextRequest) {
       documents,
     } = body;
 
-    const driverUpdate: Record<string, unknown> = {};
-    if (gender === "male" || gender === "female") driverUpdate.gender = gender;
-    if (["private", "taxi", "van", "microbus"].includes(carType)) {
-      driverUpdate.carType = carType;
-      // Server-authoritative capacity — never trust client input.
-      driverUpdate.carCapacity = carTypeToCapacity(carType as CarType);
+    const patch: DriverUpdatePatch = {};
+    if (gender === "male" || gender === "female") patch.gender = gender;
+    const normalizedCarType = normalizeCarType(carType);
+    if (normalizedCarType) {
+      patch.carType = normalizedCarType;
+      patch.carCapacity = carTypeToCapacity(normalizedCarType);
     }
     const safeCarBrand = normalizePlainText(carBrand, {
       maxLength: 60,
@@ -147,26 +229,25 @@ export async function PATCH(req: NextRequest) {
         { error: "Invalid vehicle color." },
         { status: 400 },
       );
-    if (safeCarBrand) driverUpdate.carBrand = safeCarBrand;
-    if (safeCarModel) driverUpdate.carModel = safeCarModel;
+    if (safeCarBrand) patch.carBrand = safeCarBrand;
+    if (safeCarModel) patch.carModel = safeCarModel;
     if (Number.isInteger(Number(modelYear)) && Number(modelYear) > 0)
-      driverUpdate.modelYear = Number(modelYear);
-    if (safeVehicleColor) driverUpdate.vehicleColor = safeVehicleColor;
+      patch.modelYear = Number(modelYear);
+    if (safeVehicleColor) patch.vehicleColor = safeVehicleColor;
     if (typeof plateChar1 === "string" && /^[\u0600-\u06FF]$/.test(plateChar1))
-      driverUpdate.plateChar1 = plateChar1;
+      patch.plateChar1 = plateChar1;
     if (typeof plateChar2 === "string" && /^[\u0600-\u06FF]$/.test(plateChar2))
-      driverUpdate.plateChar2 = plateChar2;
+      patch.plateChar2 = plateChar2;
     if (typeof plateChar3 === "string") {
       if (/^[\u0600-\u06FF]$/.test(plateChar3)) {
-        driverUpdate.plateChar3 = plateChar3;
+        patch.plateChar3 = plateChar3;
       } else if (plateChar3 === "") {
-        driverUpdate.plateChar3 = ""; // Clear the field
+        patch.plateChar3 = "";
       }
     }
     if (typeof plateDigits === "string" && /^\d{3,4}$/.test(plateDigits))
-      driverUpdate.plateDigits = plateDigits;
-    if (licenseExpiry?.trim())
-      driverUpdate.licenseExpiry = licenseExpiry.trim();
+      patch.plateDigits = plateDigits;
+    if (licenseExpiry?.trim()) patch.licenseExpiry = licenseExpiry.trim();
 
     const ALLOWED_DOC_KEYS = [
       "nationalIdFront",
@@ -177,65 +258,66 @@ export async function PATCH(req: NextRequest) {
       "criminalRecord",
       "profilePic",
       "carImage",
-    ];
+    ] as const;
+
     if (documents && typeof documents === "object") {
+      const docPatch: NonNullable<DriverUpdatePatch["documents"]> = {};
       for (const key of ALLOWED_DOC_KEYS) {
         if (typeof documents[key] === "string" && documents[key]) {
-          driverUpdate[`documents.${key}`] = documents[key];
+          docPatch[key] = documents[key];
         }
+      }
+      if (Object.keys(docPatch).length > 0) {
+        patch.documents = docPatch;
       }
     }
 
-    // Check if driver is making verification-related changes
-    const hasVerificationChanges =
-      Object.keys(driverUpdate).length > 0 &&
-      (driverUpdate.carType ||
-        driverUpdate.carBrand ||
-        driverUpdate.carModel ||
-        driverUpdate.modelYear ||
-        driverUpdate.vehicleColor ||
-        driverUpdate.plateChar1 ||
-        driverUpdate.plateChar2 ||
-        driverUpdate.plateChar3 ||
-        driverUpdate.plateDigits ||
-        driverUpdate.licenseExpiry ||
-        Object.keys(driverUpdate).some((k) => k.startsWith("documents.")));
+    const hasVerificationChanges = Boolean(
+      patch.carType ||
+        patch.carBrand ||
+        patch.carModel ||
+        patch.modelYear ||
+        patch.vehicleColor ||
+        patch.plateChar1 ||
+        patch.plateChar2 ||
+        patch.plateChar3 !== undefined ||
+        patch.plateDigits ||
+        patch.licenseExpiry ||
+        patch.documents,
+    );
 
-    // Get current driver status before update
-    const currentDriver = await Driver.findOne({ userId: session.userId })
-      .select("verificationStatus")
-      .lean();
-
-    // If driver is verified or pending and making changes, reset to pending
+    const currentDriver = await findDriverByUserId(session.userId);
     if (
       hasVerificationChanges &&
       currentDriver &&
       (currentDriver.verificationStatus === "verified" ||
         currentDriver.verificationStatus === "pending")
     ) {
-      driverUpdate.verificationStatus = "pending";
+      patch.verificationStatus = "pending";
     }
 
-    const driver = await Driver.findOneAndUpdate(
-      { userId: session.userId },
-      driverUpdate,
-      { returnDocument: "after" },
-    ).lean();
+    const prismaPatch = buildDriverPrismaUpdate(patch);
+    const driverRow =
+      Object.keys(prismaPatch).length > 0 && currentDriver
+        ? await prisma.driver.update({
+            where: { userId: session.userId },
+            data: prismaPatch,
+          })
+        : currentDriver;
 
-    // Notify admins if verification status was reset to pending
     if (
       hasVerificationChanges &&
       currentDriver?.verificationStatus === "verified" &&
-      driverUpdate.verificationStatus === "pending"
+      patch.verificationStatus === "pending" &&
+      driverRow
     ) {
-      await notifyAdminsDriverUpdate(
-        String(driver?._id),
-        safeName,
-        false // Update, not first submit
-      );
+      await notifyAdminsDriverUpdate(driverRow.id, safeName, false);
     }
 
-    return NextResponse.json({ ...user, driver });
+    return NextResponse.json({
+      ...userPayload,
+      driver: driverRow ? mapDriverToDto(driverRow) : null,
+    });
   } catch {
     return NextResponse.json({ error: "Update failed." }, { status: 500 });
   }

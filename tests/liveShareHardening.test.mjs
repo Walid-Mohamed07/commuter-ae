@@ -73,6 +73,12 @@ test("new shares require current explicit consent and return fields for storage"
   );
   assert.match(route, /consentAt:\s*consent\.consentAt/);
   assert.match(route, /consentVersion:\s*consent\.consentVersion/);
+  assert.match(route, /currentConsentVersion:\s*LIVE_SHARE_CONSENT_VERSION/);
+  assert.equal(
+    (route.match(/consentVersion:\s*LIVE_SHARE_CONSENT_VERSION/g) ?? []).length,
+    2,
+    "GET share state should expose the current version whether a share exists or not",
+  );
   assert.match(model, /consentAt:\s*\{\s*type:\s*Date,\s*required:\s*true\s*\}/);
   assert.match(model, /consentVersion:\s*\{\s*type:\s*String,\s*required:\s*true\s*\}/);
   assert.doesNotMatch(control, /localStorage|commuter-live-share-consent/);
@@ -136,14 +142,14 @@ test("location update filter excludes ended, revoked, inactive and expired share
   assert.deepEqual(filter.expiresAt, { $gt: now });
 });
 
-test("public route verifies the token before connecting to Mongo", async () => {
+test("public route verifies the token before querying the database", async () => {
   const route = await readFile(
     new URL("../src/app/api/live/[token]/route.ts", import.meta.url),
     "utf8",
   );
   assert.ok(
     route.indexOf("verifyShareToken(token, secret)") <
-      route.indexOf("await connectDB()"),
+      route.indexOf("prisma.tripShare"),
   );
 });
 
@@ -159,7 +165,7 @@ test("directions logging contains only provider and outcome, never request coord
   for (const [, args] of logCalls) {
     assert.match(
       args.trim(),
-      /^["'`]?\[api\/directions\] provider=[a-z]+ outcome=[a-z_]+["'`]?$/,
+      /^["'`]?\[api\/directions\] provider=[a-z]+ outcome=[a-z_]+["'`]?,?$/,
     );
   }
   assert.doesNotMatch(route, /req\.url|request payload|errorBody|data\.message/);

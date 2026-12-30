@@ -5,6 +5,7 @@ import type { GeoPoint, LatLng, StationSelection } from "./geo";
 export type PaymentStatus =
   | "pending"
   | "paid"
+  | "partially_refunded"
   | "failed"
   | "refunded"
   | "expired";
@@ -23,22 +24,26 @@ export type BookingStatus =
   | "cancelled"
   | "time_out";
 
-export type TripStatus =
-  | "pending_payment"
-  | "waiting_list"
-  | "private_ride_offered"
-  | "approved"
-  | "rejected"
-  | "submitted"
-  | "matched"
-  | "nomatch"
-  | "confirmed"
-  | "active"
-  | "completed"
-  | "no_show"
-  | "refunded"
-  | "cancelled"
-  | "time_out";
+export const TRIP_STATUSES = [
+  "pending_payment",
+  "waiting_list",
+  "private_ride_offered",
+  "approved",
+  "rejected",
+  "submitted",
+  "matched",
+  "nomatch",
+  "confirmed",
+  "pickup_in_progress",
+  "active",
+  "completed",
+  "no_show",
+  "refunded",
+  "cancelled",
+  "time_out",
+] as const;
+
+export type TripStatus = (typeof TRIP_STATUSES)[number];
 
 // ── API / view-model row shapes ───────────────────────────────────────────────
 
@@ -51,6 +56,7 @@ export type RideStatus =
 
 export interface RidePassengerRow {
   tripId: string;
+  tripNumber?: number;
   userId?: string;
   pickupAddress: string;
   dropoffAddress: string;
@@ -104,8 +110,10 @@ export interface RideRouteStopDetail extends RideRouteStopRow {
 }
 
 /** Full ride detail for driver /my-trips/[id] when viewing a matched ride. */
-export interface RideDetailView
-  extends Omit<RideListRow, "passengers" | "route"> {
+export interface RideDetailView extends Omit<
+  RideListRow,
+  "passengers" | "route"
+> {
   passengers: RidePassengerDetail[];
   route: RideRouteStopDetail[];
   routeCoordinates?: LatLng[];
@@ -128,6 +136,7 @@ export interface TripListRow {
   privateRideOffer?: {
     vehicleType: "private_car" | "taxi_private";
     priceEgp: number;
+    expiresAt: string | null;
   } | null;
   vehicleType: string;
   pickupAddress: string;
